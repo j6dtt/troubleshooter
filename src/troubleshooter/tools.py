@@ -2,14 +2,22 @@
 
 Every argument is checked here and passed as one fixed argv item. There is no shell and no
 free-form command tool, so a bad argument (or a poisoned log line) can't widen what runs.
+
+A fix is always named (one of FIXES) and built here, on the host it changes: by the model's tool call, again
+from a prepared proposal or a record (Toolbox.rebuild), or for the hub by the other host's own Tracer.
 """
 import base64
+import configparser
 import datetime
+import difflib
+import hashlib
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
+import stat
 import threading
 import time
 import urllib.error
@@ -18,11 +26,18 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import anonymize, config, hosts
-from .redact import clean
-from .run import run
+from . import anonymize, config, hosts, redact
+from .redact import clean, strip_control
+from .run import Result, run, write_as
 
 EVERY_HOST = {"what_changed"}   # on the hub, with no host named, these look at every host
+HOST_FIXES = ("docker_restart", "docker_start", "docker_stop", "swarm_restart", "swarm_scale", "edit_file")   # what a host changes of its own
+FIXES = HOST_FIXES + ("k8s_delete_pod", "k8s_restart", "k8s_scale", "k8s_rollback", "k8s_uncordon")
+EDIT_LINES = 40           # most lines an edit may take out and put in, together: the whole of it must fit on one screen
+EDIT_BYTES = 1_000_000    # largest file that is edited
+EDIT_TEXT = 8000          # most characters of the lines to replace, and of the lines that replace them
+# Settings files. Any other text file is a program or a script: edited only with edit-code "on".
+SETTINGS_FILES = (".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf", ".properties", ".xml", ".txt", ".md", ".service")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,252}$")
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
              ".pytest_cache", "dist", "build", "target", ".gradle", ".idea", "vendor"}
@@ -84,6 +99,44 @@ NO_NAMESPACE = ("nodes", "namespaces", "persistentvolumes", "storageclasses")
 SECRET_KIND = re.compile(r"^secrets?(\.|$)", re.I)
 SCALABLE = ("deployments", "statefulsets")
 RESTARTABLE = ("deployments", "statefulsets", "daemonsets")
+ROLLABLE = ("deployments",)   # what can be put back on its version before
+REVISION = "deployment.kubernetes.io/revision"
+REUSED = "deployment.kubernetes.io/revision-history"   # on a replicaset that became current more than once
+RESTARTED_AT = "metadata.annotations.kubectl.kubernetes.io/restartedAt"   # all a rolling restart changes in a pod template
+TEMPLATE_HASH = "pod-template-hash"
+CHANGES_SHOWN = 6        # differences between two versions that are spelled out; the rest are counted
+JUST_CORDONED = 600      # seconds: a node cordoned this recently is being worked on, and is left alone
+UNSCHEDULABLE = "node.kubernetes.io/unschedulable"
+# Tools that keep a workload in step with a source of their own, by the label or annotation they put on it:
+# a rollback by hand holds only until that tool looks again.
+KEEPERS = (
+    ("meta.helm.sh/release-name", "Helm installed it (release {v}): Helm goes on showing the newer version as installed, and "
+     "its next upgrade puts that back. To keep Helm in step, the operator runs: helm rollback {v}"),
+    ("argocd.argoproj.io/tracking-id", "Argo CD keeps it in step with git: with auto-sync on, it puts the newer version back "
+     "within minutes. What lasts is to revert the change in git"),
+    ("argocd.argoproj.io/instance", "Argo CD keeps it in step with git (app {v}): with auto-sync on, it puts the newer version "
+     "back within minutes. What lasts is to revert the change in git"),
+    ("kustomize.toolkit.fluxcd.io/name", "Flux keeps it in step with git ({v}): its next sync puts the newer version back. "
+     "What lasts is to revert the change in git"),
+    ("helm.toolkit.fluxcd.io/name", "Flux keeps it in step with a Helm release ({v}): its next sync puts the newer version "
+     "back. What lasts is to change the release"),
+    ("kapp.k14s.io/app", "a package install keeps it (kapp): its next sync puts the packaged version back. What lasts is "
+     "to change the package or its values"),
+)
+# How a program says, on the node itself, that it is taking the node away or working on it: a taint or an annotation.
+NODE_TAKEN = (
+    ("ToBeDeletedByClusterAutoscaler", "the cluster autoscaler is removing it"),
+    ("karpenter.sh/disrupted", "Karpenter is replacing it"),
+    ("karpenter.sh/disruption", "Karpenter is replacing it"),
+    ("node.kubernetes.io/out-of-service", "it is marked out of service"),
+    ("weave.works/kured-reboot-in-progress", "kured is rebooting it"),
+)
+WORD = {"deployments": "deployment", "statefulsets": "statefulset", "daemonsets": "daemonset", "replicasets": "replicaset",
+        "jobs": "job", "pods": "pod"}
+OWNERS = {"ReplicaSet": "replicasets", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets", "Job": "jobs"}
+# a pod waiting for one of these will not start by waiting longer
+FAILING = ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError",
+           "RunContainerError", "InvalidImageName")
 # VMware VKS: the Supervisor holds each cluster, its machines and their VMs as resources.
 CAPI = "cluster.x-k8s.io"
 VKS_KINDS = {"clusters": "clusters." + CAPI, "planes": "kubeadmcontrolplanes.controlplane." + CAPI,
@@ -140,14 +193,99 @@ def kube_error(text):
     return (text.strip().splitlines() or ["no answer"])[-1][:200]
 
 
+def _flat(value, path=""):
+    """A pod template as {path: value}, so that two can be compared part by part. A list of named things
+    (containers, env, volumes) is keyed by name: one more entry does not shift the others."""
+    out = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            out.update(_flat(v, f"{path}.{k}" if path else str(k)))
+    elif isinstance(value, list):
+        named = bool(value) and all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in value)
+        for i, v in enumerate(value):
+            out.update(_flat({k: x for k, x in v.items() if k != "name"} if named else v, f"{path}[{v['name'] if named else i}]"))
+            if named and len(v) == 1:
+                out[f"{path}[{v['name']}]"] = "set"   # nothing but its name: still there
+    else:
+        out[path] = value
+    return out
+
+
+_PART = re.compile(r"^spec\.(init)?[cC]ontainers\[([^\]]+)\]\.(.+)$")
+_ENV = re.compile(r"^env\[([^\]]+)\]\.value$")
+_LEAF = re.compile(r"([A-Za-z0-9_\-]+)(?:\[\d+\])?$")
+_UNSET = object()
+
+
+def _part(path):
+    """A path in a pod template, in words: "container api image", "container api env LOG_LEVEL"."""
+    m = _PART.match(path)
+    if m:
+        env = _ENV.match(m[3])
+        return f"{'init ' if m[1] else ''}container {m[2]} " + (f"env {env[1]}" if env else m[3])
+    for start, word in (("metadata.labels.", "label "), ("metadata.annotations.", "annotation ")):
+        if path.startswith(start):
+            return word + path[len(start):]
+    return path[5:] if path.startswith("spec.") else path
+
+
+def _value(path, value):
+    """One value of a pod template, to show: short, and never a secret."""
+    if value is _UNSET:
+        return "(not set)"
+    text = strip_control(value if isinstance(value, str) else json.dumps(value))
+    env = _PART.match(path) and _ENV.match(_PART.match(path)[3])
+    label = env[1] if env else (_LEAF.search(path) or [0, "value"])[1]
+    if redact.mask(f"{label}={text}") != f"{label}={text}":
+        return redact.MASK
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def template_changes(now, then):
+    """What going from one pod template to another changes: ([a line for each difference, images first], whether
+    the two are the same version, differing at most by the time of a rolling restart)."""
+    a, b = _flat(now), _flat(then)
+    paths = sorted((p for p in set(a) | set(b) if p != RESTARTED_AT and a.get(p, _UNSET) != b.get(p, _UNSET)),
+                   key=lambda p: (not p.endswith(".image"), p))
+    return [f"{_part(p)}: {_value(p, a.get(p, _UNSET))} -> {_value(p, b.get(p, _UNSET))}" for p in paths], not paths
+
+
 class BadInput(Exception):
     """A tool was called wrongly. The message goes back to the model so it can correct itself."""
 
 
+class Refused(BadInput):
+    """A fix that is not offered, because a check before it failed. `instead` names a safer way, if there is one."""
+
+    def __init__(self, why, instead=""):
+        super().__init__(why + (f". Instead: {instead}" if instead else "") + ".")
+        self.why, self.instead = why, instead
+
+
 @dataclass
 class Change:
+    """A fix as it is put to a person: the command, and everything needed to decide on it and to follow it up."""
     title: str
     argv: list
+    kind: str = ""         # the fix tool that built it
+    args: dict = field(default_factory=dict)      # that tool's arguments: enough to build it again, or its undo
+    lane: str = ""         # the host or cluster it is on: one change at a time there
+    name: str = ""         # the bare name of what is changed
+    own: tuple = ()        # how its own trouble reads in the list of problems, e.g. "pod shop/web-": anything
+                           # else that goes wrong after the change is a new problem
+    checked: list = field(default_factory=list)   # what was looked at and found, in plain lines
+    effect: str = ""       # what it does and what it interrupts
+    undo: str = ""         # the command that puts it back, to read; "" = nothing to put back
+    no_undo: str = ""      # then: why not
+    before: dict = field(default_factory=dict)    # what it is now: it must still be this when the change runs
+    again: object = None   # () -> Change: look at it again
+    probe: object = None   # () -> ("ok" | "wait" | "bad", words): how it is doing, for the watch afterwards
+    around: object = None  # () -> {key: text}: every problem on its host or cluster now
+    command: str = ""      # the command to show, when it is not built here (a fix on another host)
+    elsewhere: object = None   # then: how that host is asked to run and watch it; see hosts.carry_there
+    diff: list = field(default_factory=list)      # an edit of a file: its lines as a unified diff, to read before approving
+    do: object = None      # () -> Result: an edit has no command; this writes the file
+    after: str = ""        # what holds once it is done, where nothing is watched afterwards
 
 
 @dataclass
@@ -484,10 +622,14 @@ class Toolbox:
         for t in self._define(ids):
             if (t.needs_kube and not ids) or (t.change and not self.s.allow_changes):
                 continue
+            if t.name == "edit_file" and not (self.s.edit_dirs or self.agents):
+                continue   # no folder may be edited: the tool is not there at all
             if t.needs_kube and t.per_cluster:
                 t.params = {"cluster": which, **t.params}
             if self.agents and not (t.needs_kube or t.change or t.name in hosts.NOT_ASKED or t.name in ("k8s_contexts", "k8s_use_context")):
                 self._on_any_host(t)
+            elif self.agents and t.name in HOST_FIXES:
+                self._fix_on_any_host(t)
             tools[t.name] = t
         now = time.time()
         self.first_seen = {cid: self.first_seen.get(cid, now) for cid in clusters}
@@ -519,6 +661,95 @@ class Toolbox:
                 parts += ["", f"=== HOST {h} (its own Docker only) ===", text]
             return "\n".join(parts)
         tool.fn = routed
+
+    def _fix_on_any_host(self, tool):
+        """On the hub, a Docker or Swarm fix can be for another host: that host builds, runs and watches it."""
+        local = tool.fn
+        tool.params = {"host": P("string", f"Which host (default: this one, {self.here})", False, (self.here, *self.agents)),
+                       **tool.params}
+
+        def routed(host=None, reason=None, **args):
+            if host and host != self.here:
+                return self._fix_there(host, tool.name, args)
+            return local(reason=reason, **args)
+        tool.fn = routed
+
+    def _fix_there(self, host, kind, args):
+        """A fix on another host, as a Change to approve here. That host's own Tracer looks at the thing and
+        builds the command; once a person approves, it runs and watches it as ./ts there would. The hub names
+        the fix and the thing, and never sends a command. kind "undo" with the id of a fix: what puts it back."""
+        try:
+            got = json.loads(hosts.ask(self.s, host, "_fix_look", {"kind": kind, "args": args}, timeout=60))
+            if not isinstance(got, dict):
+                raise ValueError
+        except hosts.Unreachable as e:
+            raise Refused(f"{host} could not be asked: {e}") from None
+        except ValueError:
+            raise Refused(f"the Tracer on {host} is older than this one and can't make a fix for the hub: copy the "
+                          "new .py files there and restart it", f"run ./ts on {host}") from None
+        if got.get("refused"):
+            raise Refused(str(got["refused"].get("why") or "it was refused"), str(got["refused"].get("instead") or ""))
+        c = got.get("change")
+        if not isinstance(c, dict) or c.get("kind") not in HOST_FIXES + ("restore_file",):
+            raise Refused(f"{host} gave an answer that could not be read")
+        text = lambda v: clean(str(v or ""), 600)
+        change = Change(f"On host {host}: {text(c.get('title'))}", [], kind=c["kind"], args={**(c.get("args") or {}), "host": host},
+                        lane=host, name=strip_control(str(c.get("name") or ""))[:253],
+                        checked=[text(x) for x in c.get("checked") or ()], effect=text(c.get("effect")), undo=text(c.get("undo")),
+                        no_undo=text(c.get("no_undo")), before=c.get("before") or {}, command=text(c.get("command")),
+                        diff=[strip_control(str(x))[:400] for x in (c.get("diff") or [])[:4 * EDIT_LINES]],
+                        again=lambda: self._fix_there(host, kind, args))
+        look = {"kind": kind, "args": args}
+        change.elsewhere = lambda who, reason, say, log, sleep, puts_back, stop: hosts.carry_there(
+            self.s, host, look, change, who, reason, say, log, sleep, stop)
+        return change
+
+    def rebuild(self, kind, args):
+        """The Change for a fix named in a prepared proposal: built again now, with every check, as if it had
+        just been asked for. Nothing in `args` is a command: each value goes through the same checks as a tool call."""
+        if not self.s.allow_changes:
+            raise BadInput(f"Changes are switched off on {self.here} (allow-changes).")
+        a = dict(args or {})
+        host = a.pop("host", None)
+        if host and host != self.here:
+            if host not in self.agents or kind not in HOST_FIXES:
+                raise BadInput(f"{host} is not a host this one can ask for that fix.")
+            return self._fix_there(host, kind, a)
+        try:
+            if kind in ("docker_restart", "docker_start", "docker_stop"):
+                return self._docker_change(kind, str(a["container"]))
+            if kind == "swarm_restart":
+                return self.swarm_restart(str(a["service"]))
+            if kind == "swarm_scale":
+                return self.swarm_scale(str(a["service"]), int(a["replicas"]))
+            if kind == "edit_file":
+                return self.edit_file(str(a["path"]), str(a["old_text"]), str(a.get("new_text") or ""))
+            if kind == "k8s_delete_pod":
+                return self.k8s_delete_pod(str(a["cluster"]), str(a["pod"]), str(a["namespace"]))
+            if kind == "k8s_restart" and a["kind"] in RESTARTABLE:
+                return self.k8s_restart(str(a["cluster"]), a["kind"], str(a["resource"]), str(a["namespace"]))
+            if kind == "k8s_scale" and a["kind"] in SCALABLE:
+                return self.k8s_scale(str(a["cluster"]), a["kind"], str(a["resource"]), str(a["namespace"]), int(a["replicas"]))
+            if kind == "k8s_rollback":   # it checks the kind itself
+                return self.k8s_rollback(str(a["cluster"]), str(a["kind"]), str(a["resource"]), str(a["namespace"]),
+                                         int(a["revision"]) if a.get("revision") is not None else None)
+            if kind == "k8s_uncordon":
+                return self.k8s_uncordon(str(a["cluster"]), str(a["node"]))
+        except (KeyError, TypeError, ValueError):
+            raise BadInput("That fix is not described fully.") from None
+        raise BadInput(f"{kind} is not a fix known here.")
+
+    def undo_for(self, record):
+        """The Change that puts a recorded fix back, or None when it has nothing to put back. A fix on another
+        host's own Docker or Swarm is put back by that host, from its own record."""
+        host, kind = record.get("host"), str(record.get("kind") or "")
+        if host and host != self.here and not kind.startswith("k8s_"):
+            if host not in self.agents:
+                raise BadInput(f"it was made on {host}, which this host can't ask. Put it back there, with /undo in ./ts")
+            return self._fix_there(host, "undo", {"fix": str(record.get("id") or "")})
+        if not self.s.allow_changes:
+            raise BadInput(f"Changes are switched off on {self.here} (allow-changes).")
+        return self.undo_of(kind, record.get("args") or {}, record.get("before") or {})
 
     def schemas(self):
         return [t.schema() for t in self.tools.values()]
@@ -1645,25 +1876,174 @@ class Toolbox:
         return cases.search(self.s, words)
 
     # ---------- Changes: each returns a Change; the engine asks before running it ----------
-    def docker_restart(self, container):
+    # Every fix looks first. It refuses (Refused) when the thing is not there, when the change would do
+    # nothing, or when it would take down something that is working and a safer way exists. Otherwise the
+    # Change says what was seen, what the change costs, and how to put it back.
+    def _around_host(self):
+        from . import watch  # late: watch needs this module too
+        return watch.local_survey(self)["problems"]
+
+    def _around_cluster(self, cid):
+        from . import watch
+        found = {}
+        watch._section(found, self._k8s_summary(cid))
+        return found
+
+    def _container(self, container):
+        """(name, what docker inspect says) of a container that may be changed, or Refused."""
         c = self._guard(name(container, "container"))
-        return Change(f"Restart container {c}", ["docker", "restart", c])
+        r = run(["docker", "inspect", "--type", "container", c], parsed=True)
+        if not r.ok:
+            raise Refused(f"there is no container {c} on {self.here}" if "No such" in r.text
+                          else f"container {c} could not be looked at: {r.text[-200:]}")
+        d = json.loads(r.text)[0]
+        service = ((d.get("Config") or {}).get("Labels") or {}).get("com.docker.swarm.service.name")
+        if service:
+            raise Refused(f"{c} is a task of Swarm service {service}: Swarm replaces a task that is stopped or "
+                          "restarted by hand, so this would not do what it says",
+                          f"restart or scale the Swarm service {service}")
+        return c, d
+
+    @staticmethod
+    def _container_now(d):
+        """(state, health, words) of a container from docker inspect."""
+        st = d.get("State") or {}
+        state, health = st.get("Status") or "unknown", (st.get("Health") or {}).get("Status")
+        words = state
+        if state in ("exited", "dead"):
+            words += f" with exit code {st.get('ExitCode')}" + (", killed for memory" if st.get("OOMKilled") else "")
+        elif health:
+            words += f", health check {health}"
+        return state, health, words
+
+    def _docker_change(self, kind, container):
+        c, d = self._container(container)
+        state, _, words = self._container_now(d)
+        up = state in ("running", "restarting", "paused")
+        change = Change("", [], kind=kind, args={"container": c}, lane=self.here, name=c, own=(f": {c}: ",),
+                        checked=[f"it exists and is {words}"], before={"id": (d.get("Id") or "")[:12], "state": state},
+                        again=lambda: self._docker_change(kind, c), around=self._around_host)
+        if kind == "docker_start":
+            if up:
+                raise Refused(f"{c} is already {state}: there is nothing to start")
+            change.title, change.argv = f"Start container {c}", ["docker", "start", c]
+            change.effect, change.undo = "starts it; nothing else is touched", f"docker stop {c}"
+        elif kind == "docker_stop":
+            if not up:
+                raise Refused(f"{c} is already {words}: there is nothing to stop")
+            change.title, change.argv = f"Stop container {c}", ["docker", "stop", c]
+            change.effect = "stops it: whatever it serves is down until it is started again"
+            change.undo = f"docker start {c}"
+        else:
+            change.title, change.argv = f"Restart container {c}", ["docker", "restart", c]
+            if up:
+                wait = (d.get("Config") or {}).get("StopTimeout") or 10
+                change.effect = (f"stops it and starts it again: it is down for a moment (up to {wait} s to stop, "
+                                 "then its own start-up time)")
+                change.no_undo = "a restart of a running container can't be undone"
+            else:
+                change.effect = "starts it again; nothing else is touched"
+                change.undo = f"docker stop {c}  (back to stopped, as it is now)"
+        want_up, seen = kind != "docker_stop", {}
+
+        def probe():
+            r = run(["docker", "inspect", "--type", "container", c], parsed=True)
+            if not r.ok:
+                return ("bad" if want_up else "ok"), f"{c} is gone"
+            now = json.loads(r.text)[0]
+            state, health, words = self._container_now(now)
+            if not want_up:
+                return ("bad" if state in ("running", "restarting") else "ok"), f"{c} is {words}"
+            more = now.get("RestartCount", 0) - seen.setdefault("restarts", now.get("RestartCount", 0))
+            if state != "running" or health == "unhealthy":
+                return "bad", f"{c} is {words}"
+            if more > 0:
+                return "bad", f"{c} is running, but Docker has restarted it {more} more times since"
+            if health == "starting":
+                return "wait", f"{c} is running; its health check has not passed yet"
+            return "ok", f"{c} is running" + (", health check healthy" if health else "") + ", not restarted since"
+        change.probe = probe
+        return change
+
+    def docker_restart(self, container):
+        return self._docker_change("docker_restart", container)
 
     def docker_start(self, container):
-        c = self._guard(name(container, "container"))
-        return Change(f"Start container {c}", ["docker", "start", c])
+        return self._docker_change("docker_start", container)
 
     def docker_stop(self, container):
-        c = self._guard(name(container, "container"))
-        return Change(f"Stop container {c}", ["docker", "stop", c])
+        return self._docker_change("docker_stop", container)
+
+    def _service(self, service):
+        """(name, replicas wanted or None for a global service, spec, update state) of a Swarm service."""
+        v = self._guard(name(service, "service"))
+        r = run(["docker", "service", "inspect", v], parsed=True)
+        if not r.ok:
+            raise Refused(f"Swarm service {v} could not be looked at from {self.here}: "
+                          f"{(r.text.strip().splitlines() or ['no answer'])[-1][:200]}")
+        d = json.loads(r.text)[0]
+        spec = d.get("Spec") or {}
+        mode = spec.get("Mode") or {}
+        wanted = (mode.get("Replicated") or {}).get("Replicas", 1) if "Replicated" in mode else None
+        return v, wanted, spec, (d.get("UpdateStatus") or {}).get("State") or ""
+
+    def _service_probe(self, v, wanted=None):
+        def probe():
+            r = run(["docker", "service", "ls", "--filter", f"name={v}", "--format", "{{.Name}} {{.Replicas}}"])
+            row = next((x.split() for x in r.text.splitlines() if x.split()[:1] == [v]), None) if r.ok else None
+            m = re.match(r"(\d+)/(\d+)", row[1]) if row and len(row) > 1 else None
+            if not m:
+                return "wait", f"service {v} could not be read"
+            have, want = int(m[1]), int(m[2])
+            state = run(["docker", "service", "inspect", v, "--format",
+                         "{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}"]).text.strip()
+            if state in ("paused", "rollback_started", "rollback_paused", "rollback_completed"):
+                return "bad", f"service {v}: its update is {state.replace('_', ' ')}, {have} of {want} tasks running"
+            if have == want and (wanted is None or want == wanted) and state != "updating":
+                return "ok", f"service {v}: {have} of {want} tasks running"
+            return "wait", f"service {v}: {have} of {want} tasks running" + (", still updating" if state == "updating" else "")
+        return probe
 
     def swarm_restart(self, service):
-        v = self._guard(name(service, "service"))
-        return Change(f"Restart all tasks of Swarm service {v}", ["docker", "service", "update", "--force", "--detach", v])
+        v, wanted, spec, state = self._service(service)
+        if state in ("updating", "rollback_started"):
+            raise Refused(f"service {v} is already being updated ({state.replace('_', ' ')}): a second update on top "
+                          "would only add to it")
+        update = spec.get("UpdateConfig") or {}
+        each, first = update.get("Parallelism", 1) or "all", update.get("Order") == "start-first"
+        count = "its tasks, one per node" if wanted is None else f"its {wanted} task(s)"
+        effect = f"replaces {count}, {each} at a time; " + (
+            "a new task starts before the old one stops" if first else "each is stopped before its replacement starts")
+        if wanted == 1 and not first:
+            effect += ": with 1 task, the service is down meanwhile"
+        return Change(f"Restart all tasks of Swarm service {v}", ["docker", "service", "update", "--force", "--detach", v],
+                      kind="swarm_restart", args={"service": v}, lane=self.here, name=v, own=(f"replicas: {v} ", f": {v}."),
+                      checked=[f"it exists, wants {'one task per node' if wanted is None else f'{wanted} task(s)'}, "
+                               "and no update is running"],
+                      effect=effect, no_undo="a restart can't be undone", before={"replicas": wanted, "update": state},
+                      again=lambda: self.swarm_restart(v), probe=self._service_probe(v), around=self._around_host)
 
     def swarm_scale(self, service, replicas):
-        v = self._guard(name(service, "service"))
-        return Change(f"Scale Swarm service {v} to {replicas}", ["docker", "service", "scale", "--detach", f"{v}={replicas}"])
+        v, wanted, _, state = self._service(service)
+        if wanted is None:
+            raise Refused(f"service {v} is global: it runs one task on every node and can't be scaled")
+        if replicas < 0:
+            raise BadInput("replicas can't be negative.")
+        if replicas == wanted:
+            raise Refused(f"service {v} already wants {wanted} task(s): there is nothing to scale")
+        if state in ("updating", "rollback_started"):
+            raise Refused(f"service {v} is being updated ({state.replace('_', ' ')}): scale it when that has ended")
+        effect = (f"stops the service: all {wanted} task(s) are removed" if replicas == 0 else
+                  f"removes {wanted - replicas} of its {wanted} tasks" if replicas < wanted else
+                  f"adds {replicas - wanted} task(s); they need room on the nodes")
+        return Change(f"Scale Swarm service {v} from {wanted} to {replicas}",
+                      ["docker", "service", "scale", "--detach", f"{v}={replicas}"],
+                      kind="swarm_scale", args={"service": v, "replicas": replicas}, lane=self.here, name=v,
+                      own=(f"replicas: {v} ", f": {v}."),
+                      checked=[f"it exists, wants {wanted} task(s) now, and no update is running"], effect=effect,
+                      undo=f"docker service scale {v}={wanted}", before={"replicas": wanted},
+                      again=lambda: self.swarm_scale(v, replicas), probe=self._service_probe(v, replicas),
+                      around=self._around_host)
 
     def _changeable(self, cluster):
         """Nothing is changed on a Supervisor: VMware manages what is there."""
@@ -1673,20 +2053,716 @@ class Toolbox:
                            "If something there must change, tell the operator what, and that it is done in vCenter.")
         return c
 
+    def _thing(self, cid, kind, resource, ns):
+        """One object as the cluster has it now, or Refused: nothing is changed that can't be seen."""
+        obj, problem = self._json(cid, kind, resource, "-n", ns)
+        if problem:
+            raise Refused(f"{WORD.get(kind, kind)} {ns}/{resource} could not be read on {cid}: {problem}")
+        return obj
+
+    def _would_accept(self, cid, *args):
+        """Ask the cluster itself, changing nothing: a server-side dry run goes through its permissions and rules."""
+        r = run(self._kubectl(cid, *args, "--dry-run=server"))
+        if not r.ok:
+            raise Refused(f"the cluster would refuse it: {kube_error(r.text)}")
+        return "the cluster accepts it (asked with a dry run, nothing changed)"
+
+    @staticmethod
+    def _workload_now(kind, o):
+        """(pods wanted, pods ready, a sentence if a rollout is under way else "") of a workload."""
+        spec, st = o.get("spec") or {}, o.get("status") or {}
+        if kind == "daemonsets":
+            want, ready, new = st.get("desiredNumberScheduled", 0), st.get("numberReady", 0), st.get("updatedNumberScheduled", 0)
+        else:
+            want = spec.get("replicas", 1)
+            ready, new = st.get("readyReplicas", 0), st.get("updatedReplicas", 0)
+        rolling = ""
+        if (o.get("metadata") or {}).get("generation", 0) > st.get("observedGeneration", 0):
+            rolling = "a change to it has not been picked up yet"
+        elif new < want or (kind == "statefulsets" and st.get("updateRevision") and st.get("currentRevision")
+                            and st["updateRevision"] != st["currentRevision"]):
+            rolling = f"a rollout is under way ({new} of {want} pods on the new version)"
+        return want, ready, rolling
+
+    def _workload_probe(self, cid, kind, resource, ns, wanted=None, only=None):
+        """How a workload is doing after a change: ready, still settling, or its pods failing.
+        only: look for failing pods among those of this version alone (their pod-template-hash). After a
+        rollback, the pods of the version just left are still failing while they are taken away."""
+        word = WORD.get(kind, kind)
+
+        def probe():
+            o, problem = self._json(cid, kind, resource, "-n", ns)
+            if problem:
+                return "wait", f"{word} {ns}/{resource} could not be read: {problem}"
+            want, ready, rolling = self._workload_now(kind, o)
+            said = f"{word} {ns}/{resource}: {ready} of {want} pods ready"
+            if not rolling and ready >= want and (wanted is None or want == wanted):
+                return "ok", said
+            labels = ((o.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+            pods, problem = self._json(cid, "pods", "-n", ns, "-l", ",".join(f"{k}={v}" for k, v in sorted(labels.items()))) \
+                if labels else ({}, "no selector")
+            for p in (pods.get("items") or []) if not problem else []:
+                st = p.get("status") or {}
+                if only and ((p.get("metadata") or {}).get("labels") or {}).get(TEMPLATE_HASH) != only:
+                    continue
+                why = next((w for w in ((c.get("state") or {}).get("waiting", {}).get("reason")
+                                        for c in st.get("containerStatuses") or []) if w in FAILING), None)
+                if why or st.get("phase") == "Failed":
+                    return "bad", f"{said}; pod {p['metadata']['name']} is {why or 'Failed'}"
+            return "wait", said + (f"; {rolling}" if rolling else "")
+        return probe
+
     def k8s_delete_pod(self, cluster, pod, namespace):
         p, n, c = self._guard(name(pod, "pod")), self._guard(self._ns1(cluster, namespace)), self._changeable(cluster)
+        o = self._thing(c.id, "pods", p, n)
+        meta, st = o.get("metadata") or {}, o.get("status") or {}
+        owner = next((r for r in meta.get("ownerReferences") or [] if r.get("controller")), None)
+        if not owner:
+            raise Refused(f"pod {n}/{p} has no controller: nothing would make a new one, so deleting it removes it for good")
+        kind, load = OWNERS.get(owner.get("kind")), owner.get("name")
+        if not kind:
+            raise Refused(f"pod {n}/{p} belongs to a {owner.get('kind')}: it is not known here what that does when "
+                          "its pod is deleted")
+        if kind == "replicasets":
+            above = next((r for r in (self._thing(c.id, kind, load, n).get("metadata") or {}).get("ownerReferences") or []
+                          if r.get("kind") == "Deployment"), None)
+            if above:
+                kind, load = "deployments", above["name"]
+        ready = any(x.get("type") == "Ready" and x.get("status") == "True" for x in st.get("conditions") or [])
+        trouble = self._pod_trouble(o)
+        checked = [f"it exists and is {'ready' if ready else 'not ready'}" + (f" ({trouble})" if trouble else "")]
+        probe, word = None, WORD.get(kind, kind)
+        if kind == "jobs":
+            checked.append(f"job {load} owns it and decides whether to run it again")
+            effect = f"deletes this one pod; job {load} starts another if it has tries left"
+        else:
+            want, have, _ = self._workload_now(kind, self._thing(c.id, kind, load, n))
+            if ready and have <= 1:
+                raise Refused(f"{p} is the only ready pod of {word} {n}/{load}: deleting it takes the app down until "
+                              "a new pod is ready",
+                              f"a rolling restart of {word} {load}, which says before it runs whether that has downtime"
+                              if kind == "deployments" else "")
+            checked.append(f"{word} {load} owns it and makes a new one; {have} of its {want} pods are ready"
+                           + ("" if ready else ", and this one is not: deleting it loses nothing"))
+            effect = f"deletes this one pod; {word} {load} makes a new one" + (
+                f". {have - 1} other ready pod(s) keep serving" if ready else "")
+            probe = self._workload_probe(c.id, kind, load, n)
+        checked.append(self._would_accept(c.id, "delete", "pod", p, "-n", n))
         return Change(f"On cluster {c.id}: delete pod {n}/{p} (its controller makes a new one)",
-                      self._kubectl(c.id, "delete", "pod", p, "-n", n, "--wait=false"))
+                      self._kubectl(c.id, "delete", "pod", p, "-n", n, "--wait=false"),
+                      kind="k8s_delete_pod", args={"cluster": c.id, "pod": p, "namespace": n}, lane=c.id, name=p,
+                      own=(f"pod {n}/{p}:", f"pod {n}/{load}-"),   # this pod, and the one made in its place
+                      checked=checked, effect=effect, no_undo="the pod is replaced by a new one, not brought back",
+                      before={"uid": meta.get("uid", ""), "ready": ready},
+                      again=lambda: self.k8s_delete_pod(c.id, p, n), probe=probe,
+                      around=lambda: self._around_cluster(c.id))
+
+    @staticmethod
+    def _restart_cost(kind, o, want):
+        spec = o.get("spec") or {}
+        if kind == "deployments":
+            how = spec.get("strategy") or {}
+            if how.get("type") == "Recreate":
+                return f"stops all {want} pod(s) first, then starts new ones: the app is down in between"
+            most = (how.get("rollingUpdate") or {}).get("maxUnavailable", "25%")
+            down = want * int(most[:-1]) // 100 if isinstance(most, str) and most.endswith("%") else int(most)
+            if down <= 0:
+                return (f"replaces its {want} pod(s) a few at a time; a new pod must be ready before an old one "
+                        "stops, so no downtime is expected")
+            return f"replaces its {want} pod(s), with up to {min(down, want)} of them down at a time"
+        if kind == "statefulsets":
+            return f"replaces its {want} pod(s) one at a time; each is down while it restarts" + (
+                ": with 1 pod, the app is down meanwhile" if want <= 1 else "")
+        return f"replaces the pod on each of its {want} node(s) in turn; that node's pod is down while it restarts"
 
     def k8s_restart(self, cluster, kind, resource, namespace):
         r, n, c = self._guard(name(resource, "resource")), self._guard(self._ns1(cluster, namespace)), self._changeable(cluster)
+        o, word = self._thing(c.id, kind, r, n), WORD.get(kind, kind)
+        want, ready, rolling = self._workload_now(kind, o)
+        if (o.get("spec") or {}).get("paused"):
+            raise Refused(f"{word} {n}/{r} has its rollouts paused: a restart would not start until it is resumed")
+        if rolling:
+            raise Refused(f"{word} {n}/{r}: {rolling}. A second rollout on top would only add to it: wait for this "
+                          "one to end, or look at why it is stuck")
+        may = run(self._kubectl(c.id, "auth", "can-i", "patch", kind, "-n", n))
+        if (may.text.strip().splitlines() or [""])[-1] != "yes":
+            raise Refused(f"this login may not restart {word} {n}/{r}: it has no right to patch {kind} in {n}")
         return Change(f"On cluster {c.id}: rolling restart of {kind} {n}/{r}",
-                      self._kubectl(c.id, "rollout", "restart", f"{kind}/{r}", "-n", n))
+                      self._kubectl(c.id, "rollout", "restart", f"{kind}/{r}", "-n", n),
+                      kind="k8s_restart", args={"cluster": c.id, "kind": kind, "resource": r, "namespace": n},
+                      lane=c.id, name=r, own=(f"pod {n}/{r}-",),
+                      checked=[f"it exists; {ready} of its {want} pods are ready and no rollout is under way",
+                               "this login may restart it"],
+                      effect=self._restart_cost(kind, o, want), no_undo="a restart can't be undone",
+                      before={"uid": (o.get("metadata") or {}).get("uid", ""), "generation": (o.get("metadata") or {}).get("generation", 0)},
+                      again=lambda: self.k8s_restart(c.id, kind, r, n), probe=self._workload_probe(c.id, kind, r, n),
+                      around=lambda: self._around_cluster(c.id))
 
     def k8s_scale(self, cluster, kind, resource, namespace, replicas):
         r, n, c = self._guard(name(resource, "resource")), self._guard(self._ns1(cluster, namespace)), self._changeable(cluster)
-        return Change(f"On cluster {c.id}: scale {kind} {n}/{r} to {replicas}",
-                      self._kubectl(c.id, "scale", f"{kind}/{r}", f"--replicas={replicas}", "-n", n))
+        if replicas < 0:
+            raise BadInput("replicas can't be negative.")
+        o, word = self._thing(c.id, kind, r, n), WORD.get(kind, kind)
+        want, ready, _ = self._workload_now(kind, o)
+        if replicas == want:
+            raise Refused(f"{word} {n}/{r} already wants {want} pod(s): there is nothing to scale")
+        scalers, problem = self._json(c.id, "horizontalpodautoscalers", "-n", n)
+        for h in (scalers.get("items") or []) if not problem else []:
+            ref, spec = (h.get("spec") or {}).get("scaleTargetRef") or {}, h.get("spec") or {}
+            if ref.get("name") == r and str(ref.get("kind", "")).lower() + "s" == kind:
+                raise Refused(f"an autoscaler ({h['metadata']['name']}) sets the pods of {word} {n}/{r}, between "
+                              f"{spec.get('minReplicas', 1)} and {spec.get('maxReplicas')}: it would undo a scale by hand")
+        checked = [f"it exists, wants {want} pod(s) now and has {ready} ready"
+                   + ("" if problem else "; no autoscaler sets its size")]
+        checked.append(self._would_accept(c.id, "scale", f"{kind}/{r}", f"--replicas={replicas}", "-n", n))
+        effect = (f"stops the app: all {want} pod(s) are removed" if replicas == 0 else
+                  f"removes {want - replicas} of its {want} pods" if replicas < want else
+                  f"adds {replicas - want} pod(s); they need room on the nodes")
+        return Change(f"On cluster {c.id}: scale {kind} {n}/{r} from {want} to {replicas}",
+                      self._kubectl(c.id, "scale", f"{kind}/{r}", f"--replicas={replicas}", "-n", n),
+                      kind="k8s_scale", args={"cluster": c.id, "kind": kind, "resource": r, "namespace": n, "replicas": replicas},
+                      lane=c.id, name=r, own=(f"pod {n}/{r}-",), checked=checked, effect=effect,
+                      undo=f"kubectl scale {kind}/{r} --replicas={want} -n {n}",
+                      before={"uid": (o.get("metadata") or {}).get("uid", ""), "replicas": want},
+                      again=lambda: self.k8s_scale(c.id, kind, r, n, replicas),
+                      probe=self._workload_probe(c.id, kind, r, n, replicas), around=lambda: self._around_cluster(c.id))
+
+    # ---------- Kubernetes: back to the version before ----------
+    def _revisions(self, cid, o, ns):
+        """The versions of a deployment that the cluster still keeps: {revision: its replicaset}."""
+        meta = o.get("metadata") or {}
+        labels = ((o.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+        sets, problem = self._json(cid, "replicasets", "-n", ns, *(["-l", ",".join(f"{k}={v}" for k, v in sorted(labels.items()))]
+                                                                 if labels else []))
+        if problem:
+            raise Refused(f"the earlier versions of deployment {ns}/{meta.get('name')} could not be read on {cid}: {problem}")
+        kept = {}
+        for s in sets.get("items") or []:
+            m = s.get("metadata") or {}
+            if not any(x.get("kind") == "Deployment" and x.get("uid") == meta.get("uid") for x in m.get("ownerReferences") or []):
+                continue
+            try:
+                kept[int((m.get("annotations") or {}).get(REVISION))] = s
+            except (TypeError, ValueError):
+                continue
+        return kept
+
+    @staticmethod
+    def _version(replicaset):
+        """The pod template of a kept version, without the label that only names the replicaset."""
+        template = json.loads(json.dumps((replicaset.get("spec") or {}).get("template") or {}))
+        ((template.get("metadata") or {}).get("labels") or {}).pop(TEMPLATE_HASH, None)
+        return template
+
+    @staticmethod
+    def _made(replicaset):
+        """When a version first ran, or 0: a replicaset that was current more than once does not say."""
+        meta = replicaset.get("metadata") or {}
+        return 0 if REUSED in (meta.get("annotations") or {}) else when(meta.get("creationTimestamp"))
+
+    @staticmethod
+    def _keeper(meta):
+        """A sentence if a tool elsewhere decides this workload's version, else ""."""
+        marks = {**(meta.get("labels") or {}), **(meta.get("annotations") or {})}
+        for mark, words in KEEPERS:
+            if mark in marks:
+                return words.format(v=clean(str(marks[mark]), 80))
+        return ""
+
+    def k8s_rollback(self, cluster, kind, resource, namespace, revision=None):
+        """revision: the one to go to; None = the newest earlier one that really differs from what runs now."""
+        r, n, c = self._guard(name(resource, "resource")), self._guard(self._ns1(cluster, namespace)), self._changeable(cluster)
+        if kind not in ROLLABLE:
+            raise BadInput(f"kind must be one of: {', '.join(ROLLABLE)}.")
+        o, word = self._thing(c.id, kind, r, n), WORD.get(kind, kind)
+        meta, spec = o.get("metadata") or {}, o.get("spec") or {}
+        boss = next((x for x in meta.get("ownerReferences") or [] if x.get("controller")), None)
+        if boss:
+            raise Refused(f"{word} {n}/{r} is made and kept by {boss.get('kind')} {boss.get('name')}, which would put its "
+                          "own version back at once", f"look at {boss.get('kind')} {boss.get('name')}: the version is set there")
+        if spec.get("paused"):
+            raise Refused(f"{word} {n}/{r} has its rollouts paused: it can't be rolled back until it is resumed")
+        try:
+            current = int((meta.get("annotations") or {}).get(REVISION))
+        except (TypeError, ValueError):
+            raise Refused(f"{word} {n}/{r} has not rolled out once yet: there is no version to go back to") from None
+        kept, running = self._revisions(c.id, o, n), spec.get("template") or {}
+        skipped = []
+        if revision is None:
+            to = rows = None
+            for earlier in sorted((x for x in kept if x < current), reverse=True):
+                found, same = template_changes(running, self._version(kept[earlier]))
+                if not same:
+                    to, rows = earlier, found
+                    break
+                skipped.append(earlier)   # the same version: it was only restarted since
+            if to is None:
+                raise Refused(f"no earlier version of {word} {n}/{r} is kept that differs from what runs now (revision "
+                              f"{current}): there is nothing to go back to",
+                              "what_changed, to see what else changed before the trouble began")
+        else:
+            to = revision
+            if to == current:
+                raise Refused(f"{word} {n}/{r} is on revision {to} already")
+            if to not in kept:
+                raise Refused(f"revision {to} of {word} {n}/{r} is not kept any more: the cluster has cleaned it up")
+            rows, same = template_changes(running, self._version(kept[to]))
+            if same:
+                raise Refused(f"revision {to} of {word} {n}/{r} is the same version as what runs now: going to it changes nothing")
+        may = run(self._kubectl(c.id, "auth", "can-i", "patch", kind, "-n", n))
+        if (may.text.strip().splitlines() or [""])[-1] != "yes":
+            raise Refused(f"this login may not roll back {word} {n}/{r}: it has no right to patch {kind} in {n}")
+        want, _, _ = self._workload_now(kind, o)
+        state, seen = self._workload_probe(c.id, kind, r, n)()
+        since = self._made(kept[current]) if current in kept else 0
+        checked = [f"it exists and runs revision {current}" + (f", first rolled out {ago(time.time() - since)} ago" if since else "")
+                   + f". Now: {seen.split(': ', 1)[-1]}"
+                   + (". The cluster sees nothing wrong with this version" if state == "ok" else "")]
+        after = min((x for x in kept if x > to), default=None)   # the version that took over from the one we go to
+        ran = self._made(kept[to]) and after and self._made(kept[after]) and self._made(kept[after]) - self._made(kept[to])
+        checked.append(f"revision {to} is the version before it" + (f" and ran for {ago(ran)}" if ran and ran > 0 else "")
+                       + (f" (revision {', '.join(map(str, skipped))} is the same as now, only restarted)" if skipped else ""))
+        more = len(rows) - CHANGES_SHOWN
+        checked.append("going back changes: " + "; ".join(rows[:CHANGES_SHOWN]) + (f"; and {more} more" if more > 0 else ""))
+        keeper = self._keeper(meta)
+        if keeper:
+            checked.append(f"NOTE: {keeper}")
+        checked.append(self._would_accept(c.id, "rollout", "undo", f"{kind}/{r}", f"--to-revision={to}", "-n", n))
+        return Change(f"On cluster {c.id}: roll back {word} {n}/{r} to revision {to}",
+                      self._kubectl(c.id, "rollout", "undo", f"{kind}/{r}", f"--to-revision={to}", "-n", n),
+                      kind="k8s_rollback", args={"cluster": c.id, "kind": kind, "resource": r, "namespace": n, "revision": to},
+                      lane=c.id, name=r, own=(f"pod {n}/{r}-",), checked=checked,
+                      effect=(f"puts its pods back on revision {to}: {self._restart_cost(kind, o, want)}. Only what is in the "
+                              "pod template goes back (image, command, settings written in it): ConfigMaps, secrets and "
+                              "stored data stay as they are now"),
+                      undo=f"kubectl rollout undo {kind}/{r} --to-revision={current} -n {n}",
+                      before={"uid": meta.get("uid", ""), "revision": current},
+                      again=lambda: self.k8s_rollback(c.id, kind, r, n, to),
+                      probe=self._workload_probe(c.id, kind, r, n,
+                                                 only=((kept[to].get("metadata") or {}).get("labels") or {}).get(TEMPLATE_HASH)),
+                      around=lambda: self._around_cluster(c.id))
+
+    # ---------- Kubernetes: a node that takes pods again ----------
+    @staticmethod
+    def _node_now(o):
+        """(what Ready says, the other conditions that are True) of a node."""
+        found = (o.get("status") or {}).get("conditions") or []
+        return (next((x.get("status") for x in found if x.get("type") == "Ready"), "Unknown"),
+                [x.get("type") for x in found if x.get("type") != "Ready" and x.get("status") == "True"])
+
+    def _node(self, cid, node):
+        o, problem = self._json(cid, "nodes", node, "--show-managed-fields")
+        if problem:
+            raise Refused(f"node {node} could not be read on {cid}: {problem}")
+        return o
+
+    def _waiting(self, cid):
+        """How many pods wait for a node now, because none fits them; None if that can't be seen."""
+        pods, problem = self._json(cid, "pods", "--all-namespaces", "--field-selector=status.phase=Pending")
+        if problem:
+            return None
+        return sum(1 for p in pods.get("items") or []
+                   if any(x.get("type") == "PodScheduled" and x.get("status") == "False" and x.get("reason") == "Unschedulable"
+                          for x in (p.get("status") or {}).get("conditions") or []))
+
+    def _machine(self, cid, o):
+        """For a node of a VKS cluster, what the Supervisor says of the machine behind it: (True, words) when
+        that machine is being removed, (False, words) when it is not, (False, "") when nothing here can say."""
+        node = (o.get("metadata") or {}).get("name")
+        try:
+            sid = self._find_supervisor(cid)
+        except BadInput:
+            sid = None
+        if not sid:
+            return False, ""
+        items, problem = self._vks_list(sid, VKS_KINDS["machines"], None)
+        named = ((o.get("metadata") or {}).get("annotations") or {}).get(CAPI + "/machine") or node
+        held = getattr(self, "holds", {}).get(cid)
+        for m in items if not problem else []:
+            meta, st = m.get("metadata") or {}, m.get("status") or {}
+            if (st.get("nodeRef") or {}).get("name") != node and meta.get("name") != named:
+                continue
+            if held and (meta.get("labels") or {}).get(CLUSTER_LABEL, held) != held:
+                continue
+            phase = st.get("phase", "unknown")
+            if meta.get("deletionTimestamp") or phase in ("Deleting", "Deleted", "Failed"):
+                return True, f"VKS is removing its machine {meta.get('name')} (phase {phase}), as in an upgrade or a repair"
+            return False, f"VKS is not replacing its machine ({meta.get('name')} is {phase})"
+        return False, ""
+
+    def _node_probe(self, cid, node):
+        def probe():
+            o, problem = self._json(cid, "nodes", node)
+            if problem:
+                return "wait", f"node {node} could not be read: {problem}"
+            if (o.get("spec") or {}).get("unschedulable"):
+                return "bad", f"node {node} is cordoned again: something else keeps it cordoned"
+            ready, pressure = self._node_now(o)
+            if ready != "True" or pressure:
+                return "bad", f"node {node} takes pods but is not well: Ready={ready} {' '.join(pressure)}".strip()
+            waiting = self._waiting(cid)
+            return "ok", f"node {node} takes pods again" + ("" if waiting is None else f"; {waiting} pod(s) still wait for a node"
+                                                            if waiting else "; no pod waits for a node")
+        return probe
+
+    def k8s_uncordon(self, cluster, node):
+        v, c = self._guard(name(node, "node")), self._changeable(cluster)
+        o = self._node(c.id, v)
+        meta, spec = o.get("metadata") or {}, o.get("spec") or {}
+        if not spec.get("unschedulable"):
+            raise Refused(f"node {v} is not cordoned: it takes pods already", "look at why the pods do not fit it: k8s_events")
+        taints = spec.get("taints") or []
+        marks = {x.get("key") for x in taints} | set(meta.get("annotations") or {})
+        for mark, words in NODE_TAKEN:
+            if mark in marks:
+                raise Refused(f"node {v} was cordoned on purpose: {words} ({mark})", "leave it, and look at the other nodes")
+        going, machine = self._machine(c.id, o)
+        if going:
+            raise Refused(f"node {v} was cordoned on purpose: {machine}", "vks_cluster_health, to see how that is going")
+        ready, pressure = self._node_now(o)
+        if ready != "True":
+            raise Refused(f"node {v} is not ready (Ready={ready}): nothing is placed on it, cordoned or not",
+                          "find out why it is not ready: k8s_describe on the node")
+        if pressure:
+            raise Refused(f"node {v} reports {', '.join(pressure)}: pods placed there now would be pushed off again",
+                          "deal with that first")
+        since = next((when(x.get("timeAdded")) for x in taints if x.get("key") == UNSCHEDULABLE), 0)
+        who = ""
+        for f in meta.get("managedFields") or []:
+            if "f:unschedulable" in (((f.get("fieldsV1") or {}).get("f:spec")) or {}):
+                who, since = clean(str(f.get("manager") or ""), 60), since or when(f.get("time"))
+        age = time.time() - since if since else None
+        if age is not None and age < JUST_CORDONED:
+            raise Refused(f"node {v} was cordoned only {ago(age)} ago: someone or something is working on it now",
+                          "ask who cordoned it, or look again later")
+        may = run(self._kubectl(c.id, "auth", "can-i", "patch", "nodes"))
+        if (may.text.strip().splitlines() or [""])[-1] != "yes":
+            raise Refused(f"this login may not uncordon node {v}: it has no right to patch nodes",
+                          "apply k8s/fix.yaml on that cluster again: it gives that right")
+        checked = [f"it exists, is ready, and has been cordoned " + (f"for {ago(age)}" if age is not None else "since a time it does not say")
+                   + (", by hand with kubectl" if who.startswith("kubectl") else "")]
+        if who and not who.startswith("kubectl"):
+            checked.append(f"NOTE: it was cordoned by a program ({who}), not by hand with kubectl: that program may cordon it again")
+        if machine:
+            checked.append(machine)
+        other = sorted(x.get("key", "?") for x in taints if x.get("key") != UNSCHEDULABLE and x.get("effect") in ("NoSchedule", "NoExecute"))
+        if other:
+            checked.append(f"it keeps its other taint(s), {', '.join(other)}: only pods that put up with those go there")
+        waiting = self._waiting(c.id)
+        if waiting is not None:
+            checked.append(f"{waiting} pod(s) wait for a node now" if waiting else
+                           "no pod waits for a node now: nothing is held up by this node being cordoned")
+        checked.append(self._would_accept(c.id, "uncordon", v))
+        return Change(f"On cluster {c.id}: uncordon node {v} (it takes new pods again)", self._kubectl(c.id, "uncordon", v),
+                      kind="k8s_uncordon", args={"cluster": c.id, "node": v}, lane=c.id, name=v, own=(f"node {v}:",),
+                      checked=checked,
+                      effect="new pods may be placed on it again" + (f"; the {waiting} waiting now may go there" if waiting else "")
+                             + ". Pods that run on other nodes are not moved",
+                      undo=f"kubectl cordon {v}", before={"uid": meta.get("uid", "")},
+                      again=lambda: self.k8s_uncordon(c.id, v), probe=self._node_probe(c.id, v),
+                      around=lambda: self._around_cluster(c.id))
+
+    def k8s_cordon(self, cluster, node):
+        """Never offered as a fix: built only to put an uncordon back."""
+        v, c = self._guard(name(node, "node")), self._changeable(cluster)
+        o = self._node(c.id, v)
+        if (o.get("spec") or {}).get("unschedulable"):
+            raise Refused(f"node {v} is cordoned already: there is nothing to put back")
+        return Change(f"On cluster {c.id}: cordon node {v} again", self._kubectl(c.id, "cordon", v),
+                      kind="k8s_cordon", args={"cluster": c.id, "node": v}, lane=c.id, name=v, own=(f"node {v}:",),
+                      checked=["it exists and takes pods now", self._would_accept(c.id, "cordon", v)],
+                      effect="no new pods are placed on it. The pods on it now stay and keep running",
+                      no_undo="putting a fix back is not itself put back: uncordon it again if that is wanted",
+                      before={"uid": (o.get("metadata") or {}).get("uid", "")}, again=lambda: self.k8s_cordon(c.id, v),
+                      after="the node takes no new pods; the pods on it stay", around=lambda: self._around_cluster(c.id))
+
+    # ---------- Editing a file ----------
+    # An edit replaces lines that are in a file, once, by other lines. Nothing here makes a file, removes one or
+    # runs anything. The file is written in place as the user who owns it, never as root, and only in a folder
+    # named in edit-dirs that is also mounted read-write. The whole edit is shown as a diff before anyone approves.
+    @staticmethod
+    def _sha(data):
+        return hashlib.sha256(data).hexdigest()[:16]
+
+    def _owner_name(self, uid):
+        """The host's own name for a user, read from its passwd file; the number if it has none."""
+        try:
+            with open(self.s.host_root.rstrip("/") + "/etc/passwd", encoding="utf-8", errors="replace") as f:
+                for row in f:
+                    parts = row.split(":")
+                    if len(parts) > 2 and parts[2] == str(uid):
+                        return parts[0]
+        except OSError:
+            pass
+        return f"user {uid}"
+
+    @staticmethod
+    def _may_write_as(uid):
+        """True when this process is that user, or is root and may become another user (SETUID and SETGID)."""
+        if os.geteuid() == uid:
+            return True
+        if os.geteuid() != 0:
+            return False
+        try:
+            with open("/proc/self/status") as f:
+                caps = next(int(row.split()[1], 16) for row in f if row.startswith("CapEff:"))
+        except (OSError, StopIteration, ValueError):
+            return True   # can't tell: the write itself will say
+        return bool(caps >> 6 & 1 and caps >> 7 & 1)
+
+    def _edit_target(self, path):
+        """(the file's path on the host, where it is read here, where it is written here, its stat), or Refused."""
+        s, root = self.s, self.s.host_root.rstrip("/")
+        if not s.edit_dirs:
+            raise Refused(f"no folder on {self.here} may be edited (edit-dirs is empty)",
+                          "show the change as a diff for the operator to apply")
+        real = os.path.realpath(root + "/" + str(path).strip().lstrip("/"))
+        inner = real[len(root):] if real.startswith(root + "/") else ""
+        home = next((d for d in s.edit_dirs if inner == d or inner.startswith(d + "/")), None)
+        if not home:
+            raise Refused(f"{path} is not in a folder Tracer may edit on {self.here} ({', '.join(s.edit_dirs)})",
+                          "show the change as a diff for the operator to apply")
+        if SECRET_FILE.search(inner):
+            raise Refused(f"{inner} is a secret file: it is never read and never edited")
+        skipped = next((part for part in inner.split("/")[:-1] if part in SKIP_DIRS), None)
+        if skipped:
+            raise Refused(f"{inner} is inside {skipped}, which holds generated or version-control files")
+        folder = os.path.dirname(real)
+        while len(folder) >= len(root + home):   # Tracer does not rewrite itself
+            if os.path.isfile(folder + "/src/troubleshooter/engine.py"):
+                raise Refused(f"{inner} belongs to Tracer itself, which it does not edit")
+            folder = os.path.dirname(folder)
+        try:
+            st = os.lstat(real)
+        except OSError:
+            raise Refused(f"there is no file {inner} on {self.here}: Tracer changes lines in a file that exists, it "
+                          "does not make new files") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{inner} is not an ordinary file")
+        if st.st_size > EDIT_BYTES:
+            raise Refused(f"{inner} is {st.st_size // 1000} kB, more than the {EDIT_BYTES // 1000} kB that is edited")
+        if st.st_uid == 0:
+            raise Refused(f"{inner} is owned by root, and root's files are not edited")
+        write = s.edit_root.rstrip("/") + inner
+        try:
+            there = os.stat(write)
+        except OSError:
+            there = None
+        if not there or (there.st_ino, there.st_size) != (st.st_ino, st.st_size):
+            raise Refused(f"{home} is in edit-dirs, but it is not mounted read-write in Tracer's container on {self.here}",
+                          f'add "- {home}:{s.edit_root.rstrip("/")}{home}" to the volumes in compose.yaml, then docker compose up -d')
+        if not self._may_write_as(st.st_uid):
+            raise Refused(f"Tracer may not write as the file's owner on {self.here}",
+                          "add SETUID and SETGID to cap_add in compose.yaml, then docker compose up -d")
+        return inner, real, write, st
+
+    @staticmethod
+    def _parses(name, text):
+        """(the kind of file, "" if it reads as that kind or why it does not); (None, "") where nothing here can
+        check the kind. YAML has no reader in this image: only a tab used to indent, always wrong in YAML, is found."""
+        low = name.lower()
+        kind = ("JSON" if low.endswith(".json") else "Python" if low.endswith(".py") else "TOML" if low.endswith(".toml")
+                else "an ini file" if low.endswith((".ini", ".cfg")) else "YAML" if low.endswith((".yaml", ".yml")) else None)
+        if kind is None:
+            return None, ""
+        try:
+            if kind == "JSON":
+                json.loads(text)
+            elif kind == "Python":
+                compile(text, name, "exec")
+            elif kind == "TOML":
+                import tomllib
+                tomllib.loads(text)
+            elif kind == "an ini file":
+                configparser.ConfigParser(strict=False, interpolation=None).read_string(text)
+            else:
+                bad = next((n for n, row in enumerate(text.splitlines(), 1) if re.match(r"^ *\t", row)), 0)
+                if bad:
+                    return kind, f"line {bad} is indented with a tab"
+        except Exception as e:  # each reader has its own errors: all of them mean "does not read as that"
+            return kind, clean(f"{type(e).__name__}: {e}", 200)
+        return kind, ""
+
+    def _file_users(self, inner):
+        """Names of the containers that mount the file or a folder above it, or were started from it (compose)."""
+        names = [n for n in run(["docker", "ps", "--format", "{{.Names}}"]).text.split() if NAME.match(n)][:300]
+        if not names:
+            return []
+        r = run(["docker", "inspect", "--type", "container", *names], parsed=True)
+        try:
+            rows = json.loads(r.text) if r.ok else []
+        except ValueError:
+            rows = []
+        found = []
+        for d in rows:
+            labels = (d.get("Config") or {}).get("Labels") or {}
+            mine = self.s.edit_root.rstrip("/") + "/"   # Tracer's own read-write mount of the folder is not a use of the file
+            sources = [str(m.get("Source") or "").rstrip("/") for m in d.get("Mounts") or []
+                       if m.get("Type") == "bind" and not str(m.get("Destination") or "").startswith(mine)]
+            mounts = any(src and (inner == src or inner.startswith(src + "/")) for src in sources)   # "/" is no app's mount
+            started = inner in str(labels.get("com.docker.compose.project.config_files") or "").split(",")
+            if mounts or started:
+                found.append(str(d.get("Name") or "").lstrip("/"))
+        return sorted(found)
+
+    @staticmethod
+    def _copy_name(inner):
+        """Where the copy of a file is kept, under logs/fixes/backups: named anew for every edit."""
+        return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + "/" + os.path.basename(inner)
+
+    def _put_file(self, inner, write, was, now, st, copy):
+        """Write `now` over the file that holds `was`, as its owner, after saving a copy of it as `copy`. Result."""
+        stamp = copy.split("/")[0]
+        try:
+            with open(write, "rb") as f:
+                if f.read() != was:
+                    return Result(False, f"{inner} changed just before it was written, so nothing was written")
+            folder = os.path.join(self.s.log_dir, "fixes", "backups", stamp)
+            os.makedirs(folder, mode=0o700)
+            with os.fdopen(os.open(os.path.join(folder, os.path.basename(inner)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(was)
+        except OSError as e:
+            return Result(False, f"a copy of {inner} could not be saved first ({e}), so nothing was written")
+        done = write_as(write, now, st.st_uid, st.st_gid)
+        try:
+            with open(write, "rb") as f:
+                held = f.read()
+        except OSError as e:
+            held = None
+            done = Result(False, f"{inner} can't be read back: {e}")
+        if held != now:
+            why = done.text or "what is in the file is not what was written"
+            if held == was:
+                return Result(False, f"{why}. {inner} is as it was")
+            return Result(False, f"{why}. {inner} may be half written: the copy saved first is logs/fixes/backups/{stamp}/"
+                                 f"{os.path.basename(inner)}")
+        return Result(True, f"Wrote {inner} as {self._owner_name(st.st_uid)}. The file as it was is saved in "
+                            f"logs/fixes/backups/{stamp}/{os.path.basename(inner)}")
+
+    def _edit_effect(self, inner):
+        users = self._file_users(inner)
+        if not users:
+            return "changes this file only. Nothing is restarted, and no running container was found that mounts it"
+        compose = bool(re.search(r"(^|/)(docker-)?compose[^/]*\.ya?ml$", inner))
+        return (f"changes this file only. Nothing is restarted. Used by: {', '.join(users[:6])}"
+                + (f" and {len(users) - 6} more" if len(users) > 6 else "")
+                + (". A compose file is read again at the next docker compose up -d, which is yours to run" if compose else
+                   ". They read it when they start: restarting one is a separate fix"))
+
+    def edit_file(self, path, old_text, new_text):
+        old, new = old_text or "", new_text or ""
+        if not old.strip():
+            raise BadInput("old_text is empty: quote the exact lines to replace.")
+        if len(old) > EDIT_TEXT or len(new) > EDIT_TEXT:
+            raise BadInput(f"old_text and new_text may each be {EDIT_TEXT} characters at most: make a smaller edit.")
+        if old == new:
+            raise BadInput("old_text and new_text are the same: nothing would change.")
+        inner, real, write, st = self._edit_target(path)
+        code = not inner.lower().endswith(SETTINGS_FILES)
+        if code and not self.s.edit_code:
+            raise Refused(f"{inner} is a program or a script, and editing those is switched off on {self.here} (edit-code)",
+                          "show the change as a diff for the operator to apply")
+        try:
+            with open(real, "rb") as f:
+                was = f.read()
+            text = was.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refused(f"{inner} can't be read as text ({type(e).__name__})") from None
+        if "\x00" in text:
+            raise Refused(f"{inner} is not a text file")
+        count = text.count(old)
+        if count != 1:   # for the model to put right: the person is not asked about an edit that does not fit
+            masked = " A line whose value is shown as *** can't be matched: tell the operator which line to change." if "***" in old else ""
+            raise BadInput((f"old_text is not in {inner}. Read the file again and quote the lines exactly, with their "
+                            f"indentation.{masked}") if not count else
+                           f"old_text is in {inner} {count} times: quote more lines around it, so that it is there once.")
+        after = text.replace(old, new, 1)
+        diff = list(difflib.unified_diff(text.splitlines(), after.splitlines(), inner, inner + " (after)", lineterm="", n=2))
+        out = sum(1 for row in diff[2:] if row.startswith("-"))
+        put = sum(1 for row in diff[2:] if row.startswith("+"))
+        if not out + put:
+            raise BadInput("That edit changes no line.")
+        if out + put > EDIT_LINES:
+            raise Refused(f"it changes {out + put} lines, more than the {EDIT_LINES} that can be read on one screen before approving",
+                          "a smaller edit, or the whole change as a diff for the operator to apply")
+        owner = self._owner_name(st.st_uid)
+        checked = [f"it exists, belongs to {owner}, and the lines to replace are in it exactly once"]
+        kind, wrong = self._parses(inner, after)
+        if kind is None or self._parses(inner, text)[1]:   # no reader for it, or it did not read as that before either
+            checked.append("nothing here can check this kind of file for mistakes: read the diff with care")
+        elif wrong:
+            raise Refused(f"after the edit {inner} would no longer read as {kind}: {wrong}")
+        elif kind == "YAML":
+            checked.append("YAML can't be fully checked here (only that no tab is used to indent): read the diff with care")
+        else:
+            checked.append(f"it still reads as {kind} after the edit")
+        folder = os.path.dirname(real)
+        while len(folder) > len(self.s.host_root.rstrip("/")):
+            if os.path.exists(folder + "/.git"):
+                checked.append("it is in a git repository: the edit shows in git diff, and nothing is committed")
+                break
+            folder = os.path.dirname(folder)
+        lines = lambda n, word: f"{n} line{'' if n == 1 else 's'} {word}"
+        copy = self._copy_name(inner)
+        return Change(f"Edit {inner}: " + ", ".join(x for x in (out and lines(out, "out"), put and lines(put, "in")) if x), [],
+                      kind="edit_file", args={"path": inner, "old_text": old, "new_text": new, "copy": copy,
+                                              "after": self._sha(after.encode("utf-8"))},
+                      lane=self.here, name=inner, checked=checked, effect=self._edit_effect(inner),
+                      undo="the copy saved first is put back", before={"sha": self._sha(was), "size": len(was)},
+                      command=f"no command: Tracer writes the file itself, as {owner}", diff=diff,
+                      again=lambda: self.edit_file(inner, old, new),
+                      do=lambda: self._put_file(inner, write, was, after.encode("utf-8"), st, copy),
+                      after="the file is written and nothing was restarted")
+
+    def restore_file(self, path, copy, after):
+        """What puts an edited file back: the copy saved before the edit, if the file is still as that edit left it."""
+        inner, real, write, st = self._edit_target(path)
+        base = os.path.realpath(os.path.join(self.s.log_dir, "fixes", "backups"))
+        saved = os.path.realpath(os.path.join(base, str(copy)))
+        if not saved.startswith(base + "/"):
+            raise BadInput("That is not a saved copy.")
+        try:
+            with open(saved, "rb") as f:
+                was = f.read()
+            with open(real, "rb") as f:
+                now = f.read()
+        except OSError:
+            raise Refused(f"the copy of {inner} saved before the edit is gone, or the file can't be read") from None
+        if self._sha(now) != after:
+            raise Refused(f"{inner} was changed again after that edit: putting the old copy back would lose the newer change",
+                          f"compare it by hand with logs/fixes/backups/{copy}")
+        diff = list(difflib.unified_diff(now.decode("utf-8", "replace").splitlines(), was.decode("utf-8", "replace").splitlines(),
+                                         inner, inner + " (as it was)", lineterm="", n=2))
+        return Change(f"Put {inner} back as it was before the edit", [], kind="restore_file",
+                      args={"path": inner, "copy": str(copy), "after": after}, lane=self.here, name=inner,
+                      checked=["it is still exactly as that edit left it", "the copy saved before the edit is there"],
+                      effect=self._edit_effect(inner), no_undo="putting a file back is not itself put back: make the edit again if it is wanted",
+                      before={"sha": self._sha(now), "size": len(now)}, diff=diff,
+                      command=f"no command: Tracer writes the file itself, as {self._owner_name(st.st_uid)}",
+                      again=lambda: self.restore_file(inner, copy, after),
+                      do=lambda: self._put_file(inner, write, now, was, st, self._copy_name(inner)),
+                      after="the file is as it was before the edit; nothing was restarted")
+
+    def undo_of(self, kind, args, before):
+        """The Change that puts back what a fix did, built here from what the record says was changed. None when
+        there is nothing to put back. It is a fix like any other: checked, approved and watched."""
+        if kind == "edit_file":
+            return self.restore_file(args["path"], args["copy"], args["after"])
+        if kind == "docker_start":
+            return self.docker_stop(args["container"])
+        if kind == "docker_stop":
+            return self.docker_start(args["container"])
+        if kind == "docker_restart" and before.get("state") not in ("running", "restarting", "paused"):
+            return self.docker_stop(args["container"])
+        if kind == "swarm_scale":
+            return self.swarm_scale(args["service"], int(before["replicas"]))
+        if kind == "k8s_scale":
+            return self.k8s_scale(args["cluster"], args["kind"], args["resource"], args["namespace"], int(before["replicas"]))
+        if kind == "k8s_rollback":   # back on the version it was on: that one is a revision like any other
+            return self.k8s_rollback(args["cluster"], args["kind"], args["resource"], args["namespace"], int(before["revision"]))
+        if kind == "k8s_uncordon":
+            return self.k8s_cordon(args["cluster"], args["node"])
+        return None
 
     # ---------- Catalogue ----------
     def _define(self, ids=()):
@@ -1838,24 +2914,44 @@ class Toolbox:
               "confirm. Search with the error text and the app or resource name. Without words: the list of cases.",
               "Looked for past cases about {words}", self.past_cases,
               {"words": P("string", "Words to look for, separated by spaces or |")}),
-            t("docker_restart", "Restart a container. Asks the operator first.", "Restart container {container}",
+            t("edit_file", "Change lines in a settings file" + (", a program or a script" if self.s.edit_code else "") + " of an app: "
+              "old_text, exactly as it is in the file with its indentation and there only once, is replaced by new_text. Read the "
+              "file first; quote a few lines around the change so old_text is unique. Small edits only: " + str(EDIT_LINES) + " changed "
+              "lines at most. It looks first, shows the operator the diff, and writes the file only if they approve. It "
+              "restarts nothing: offer the restart as a separate fix. A line whose value shows as *** can't be edited. "
+              "It does not make or remove files.", "Edit {path}",
+              reasoned(self.edit_file), {"path": P("string", "The file, as a full path on its host", True),
+                                         "old_text": P("string", "The exact lines to replace, as they are in the file", True),
+                                         "new_text": P("string", "The lines to put in their place; empty removes them"),
+                                         "reason": reason}, change=True),
+            t("docker_restart", "Restart a container. Looks first, asks the operator, then watches whether it held.", "Restart container {container}",
               reasoned(self.docker_restart), {"container": cont, "reason": reason}, change=True),
-            t("docker_start", "Start a stopped container. Asks the operator first.", "Start container {container}",
+            t("docker_start", "Start a stopped container. Looks first, asks the operator, then watches whether it stays up.", "Start container {container}",
               reasoned(self.docker_start), {"container": cont, "reason": reason}, change=True),
-            t("docker_stop", "Stop a container. Asks the operator first.", "Stop container {container}",
+            t("docker_stop", "Stop a container. Looks first, then asks the operator.", "Stop container {container}",
               reasoned(self.docker_stop), {"container": cont, "reason": reason}, change=True),
-            t("swarm_restart", "Restart a service's tasks. Asks the operator first.", "Restart Swarm service {service}",
+            t("swarm_restart", "Restart a service's tasks. Looks first, asks the operator, then watches whether it settles.", "Restart Swarm service {service}",
               reasoned(self.swarm_restart), {"service": svc, "reason": reason}, change=True),
-            t("swarm_scale", "Change a service's replicas. Asks the operator first.", "Scale Swarm service {service}",
+            t("swarm_scale", "Change a service's replicas. Looks first, asks the operator, then watches whether it settles.", "Scale Swarm service {service}",
               reasoned(self.swarm_scale), {"service": svc, "replicas": reps, "reason": reason}, change=True),
-            t("k8s_delete_pod", "Delete a pod so its controller replaces it. Asks the operator first.", "Delete pod {pod}",
+            t("k8s_delete_pod", "Delete a pod so its controller replaces it. Refused for a pod with no controller, or the only ready one. Asks the operator, then watches.", "Delete pod {pod}",
               reasoned(self.k8s_delete_pod), {"pod": pod, "namespace": ns1, "reason": reason}, change=True, needs_kube=True),
-            t("k8s_restart", "Rolling restart. Asks the operator first.", "Restart {kind} {name}",
+            t("k8s_restart", "Rolling restart. Looks first and says whether it has downtime, asks the operator, then watches the rollout.", "Restart {kind} {name}",
               reasoned(lambda cluster, kind, name, namespace: self.k8s_restart(cluster, kind, name, namespace)),
               {"kind": P("string", "Kind", True, RESTARTABLE), "name": res, "namespace": ns1, "reason": reason},
               change=True, needs_kube=True),
-            t("k8s_scale", "Change replicas. Asks the operator first.", "Scale {kind} {name}",
+            t("k8s_scale", "Change replicas. Looks first, asks the operator, then watches whether the pods get ready.", "Scale {kind} {name}",
               reasoned(lambda cluster, kind, name, namespace, replicas: self.k8s_scale(cluster, kind, name, namespace, replicas)),
               {"kind": P("string", "Kind", True, SCALABLE), "name": res, "namespace": ns1, "replicas": reps, "reason": reason},
               change=True, needs_kube=True),
+            t("k8s_rollback", "Put a deployment back on the version before its last rollout, when that rollout is what broke it "
+              "(a new image, or a setting in its pod template). Looks first and says what goes back, asks the operator, then "
+              "watches the rollout. ConfigMaps, secrets and data are not put back.", "Roll back {kind} {name}",
+              reasoned(lambda cluster, kind, name, namespace: self.k8s_rollback(cluster, kind, name, namespace)),
+              {"kind": P("string", "Kind", True, ROLLABLE), "name": res, "namespace": ns1, "reason": reason},
+              change=True, needs_kube=True),
+            t("k8s_uncordon", "Let a cordoned node (SchedulingDisabled) take new pods again, when pods wait for a node because "
+              "of it. Refused when the node is not ready, is being replaced, or was cordoned minutes ago. Asks the operator, "
+              "then watches.", "Uncordon node {node}",
+              reasoned(self.k8s_uncordon), {"node": P("string", "Node name", True), "reason": reason}, change=True, needs_kube=True),
         ]

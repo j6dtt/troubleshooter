@@ -23,7 +23,53 @@ host's `python3` (3.6 or newer). Everything is in `src/`, so an update is
 
 In the chat: `/context` lists and switches Kubernetes contexts, `/new` forgets the conversation, `/tools` lists tools, `/quit`
 leaves, Ctrl-C stops an answer. A fix shows the exact command and runs only
-if you type `yes`. Piped input can never approve.
+if you type the word it shows, a different one each time. Piped input can
+never approve.
+
+## Fixes
+
+The model never writes a command that runs. It picks one of a fixed set of
+fixes and names the thing; Tracer builds the command and looks first.
+
+- **Before it asks:** the thing must be there and the fix must do something.
+  It refuses to delete a pod that has no controller or is the only ready one,
+  to restart on top of a running rollout, and anything the cluster itself would
+  refuse (asked with a server-side dry run). A refused fix says why.
+- **The prompt** shows what it checked, the effect (what is down meanwhile),
+  how to undo it, and the command.
+- **After you type the word:** it looks once more and runs nothing if the thing changed. One
+  change at a time per host or cluster. The fix is recorded before it runs.
+- **Then it watches** for `fix-watch-minutes` (5) and says how it ended: fixed,
+  not fixed, a new problem appeared, or not settled yet. A fix that did not
+  help is not run a second time.
+- `/fixes` lists the fixes with who approved each and how it ended
+  (`logs/fixes/<host>.jsonl`). `/undo` puts back the last start, stop, scale,
+  rollback or uncordon; a restart or a deleted pod has nothing to put back.
+- **Roll back a deployment:** when a rollout broke it, the version before is
+  put back. The prompt lists what goes back (images first, secrets masked) and
+  says that ConfigMaps, secrets and data do not. It passes over a version that
+  was only restarted, and notes when Helm, Argo CD, Flux or kapp decides the
+  version.
+- **Uncordon a node:** lets a node that was left cordoned take pods again.
+  Refused when it was cordoned minutes ago, is not ready or under pressure, or
+  is being taken away (a VKS upgrade or repair, the autoscaler, kured).
+- **On another host:** on the hub, a container or Swarm fix can name another
+  host. The hub sends which fix and which thing, never a command. The other
+  host looks, builds the command, runs it once you approve, watches it and
+  keeps its own record. `AGENT_KEY` therefore allows these fixes, not only
+  looking; `allow-changes: "false"` on a host makes its agent refuse them.
+- **Editing a file:** off until folders are named in `edit-dirs` (and mounted
+  read-write under `/edit`). An edit replaces lines that are in a file exactly
+  once; the whole diff is shown before the word. It is written in place as the
+  file's owner, never as root, after a copy is saved; `/undo` puts the copy
+  back. Settings files only unless `edit-code: "on"`. Never `.env`, keys,
+  root's files or Tracer's own. It restarts nothing and never commits.
+- **On the page:** only accounts named in `web-approvers` may run a fix; with
+  none, the page looks only. The model can only prepare a fix there: a card
+  with what was checked, nothing changed. **Review and run** looks again and
+  shows a random word; the hub runs the fix only when that word comes back.
+  `/fixes` on the Trace view lists them, with **Undo**. An auto-trace may
+  prepare one fix for an approver; it never runs it.
 
 Settings are in the block at the top of `compose.yaml`, your own copy of
 `compose.example.yaml`. It is never in git, so host names and ports stay local.
@@ -56,7 +102,8 @@ Log: `logs/<date>.log`, including every approval and refusal.
   prints only what is NEW or OK AGAIN. No model is used. Leave it running to
   always have a history for "what changed".
 - **`/report`:** in a chat, writes up the findings as an incident report and
-  saves it in the log folder under `reports/`.
+  saves it in the log folder under `reports/`, named after the problem as a
+  case is.
 - **`/case`:** when a problem is solved, saves a short note (symptom, cause,
   fix, how to recognise it) after you confirm it. Later chats search these
   first and still check the live system. Notes are in `runbooks/_cases/<host>/`,
@@ -73,17 +120,20 @@ names the hub; the hosts in `agent-hosts` are agents.
                          │  encrypted, shared key, hub only
                         AGENTS: their own Docker, host and app files
 
-- **Agents** listen on `agent-port` (8001) and run only the fixed read tools,
-  only for the hub: no fixes, no Kubernetes, no shell.
+- **Agents** listen on `agent-port` (8001) and answer only the hub: the fixed
+  read tools, and a named fix of their own Docker or Swarm once a person
+  approved it at the hub (see Fixes). No Kubernetes, no shell.
 - **`./ts setup`** makes the shared key and the certificate once; they go to
   `.env` and `certs/` and are never shown.
-- **The page** is at `https://<hub>:<web-port>` (9001). It looks only; fixes
-  stay in `./ts`. Accounts: `./ts user add NAME`, kept in `.env` as hashes.
+- **The page** is at `https://<hub>:<web-port>` (9001). Everyone may look;
+  only accounts in `web-approvers` may run a fix (see Fixes). Accounts:
+  `./ts user add NAME`, kept in `.env` as hashes.
 - **Your own certificate for the page:** `./ts setup --web-cert CERT KEY`, so
   browsers don't warn. Hosts keep talking to each other with the one
   `./ts setup` made.
 - **`./ts` on the hub** can look at the other hosts ("why is relay unhealthy
-  on host-02?"). On an agent host it sees only that host.
+  on host-02?") and fix a container or Swarm service there. On an agent host
+  it sees only that host.
 - **Docker only:** `kubernetes: "off"` removes every cluster tool and mention.
 
 The page's files live in `webpage.py`, so an update is `.py` files only, and
@@ -165,8 +215,9 @@ Once per workload cluster:
 
 - `--look-only`: get, list and watch on pods, logs, events, nodes, workloads
   and storage in every namespace (`k8s/look.yaml`). No Secrets, no changes.
-- Without it, the fix rights too (`k8s/fix.yaml`): delete a pod, exec, restart
-  and scale, for fixes you approve in `./ts`. The page looks only either way.
+- Without it, the fix rights too (`k8s/fix.yaml`): delete a pod, exec, restart,
+  scale and roll back, and uncordon a node, for fixes you approve in `./ts` or,
+  as an approver, on the page.
 - Nothing runs in the cluster: no pod and no image, so it works air-gapped.
 - Name it after the cluster: a file in `./kube` wins over a context of the
   same name in `~/.kube`, so the card stays the same.

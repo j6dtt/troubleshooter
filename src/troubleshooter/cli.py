@@ -7,10 +7,11 @@ import os
 import shutil
 import socket
 import sys
+import textwrap
 import threading
 import time
 
-from . import __version__, cases, config, history, hosts, learn, links, llm, watch
+from . import __version__, cases, config, history, hosts, learn, links, llm, remedy, watch
 from .engine import Session
 from .redact import strip_control
 from .run import run
@@ -26,6 +27,8 @@ Follow-up questions keep the conversation going.
   /case           save this problem and its fix for later chats
   /traces         the traces Tracer started by itself
   /traces N       open trace N here: read it, ask more, fix it
+  /fixes          the fixes made so far, by whom, and how each ended
+  /undo           put back the last fix made from this host
   /new    forget this conversation, start again
   /tools  list what I can look at and change
   /help   this list
@@ -65,7 +68,7 @@ def intro(settings, box):
     trail = ("\033[38;5;240m  ─" + "\033[38;5;45m●\033[38;5;240m─────" * 3 + "\033[38;5;51m▶\033[0m"
              "  \033[2msymptom → evidence → cause → fix\033[0m")
     print(trail)
-    print(f"  \033[2mv{__version__} · looks freely, changes only after you say yes\033[0m\n")
+    print(f"  \033[2mv{__version__} · looks freely, changes only after you confirm\033[0m\n")
     for name, value in facts:
         print(f"  \033[38;5;45m{name:<11}\033[0m{value}")
     print()
@@ -77,10 +80,12 @@ class Spinner:
     def __init__(self):
         self._stop = threading.Event()
         self._thread = None
+        self.doing = "thinking"
 
-    def start(self):
+    def start(self, doing="thinking"):
         if not TTY or self._thread:
             return
+        self.doing = doing
         self._stop.clear()
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
@@ -88,7 +93,7 @@ class Spinner:
     def _spin(self):
         begun = time.monotonic()
         while not self._stop.wait(1):
-            sys.stdout.write(f"\r  thinking... {time.monotonic() - begun:.0f}s ")
+            sys.stdout.write(f"\r  {self.doing}... {time.monotonic() - begun:.0f}s ")
             sys.stdout.flush()
 
     def stop(self):
@@ -100,10 +105,21 @@ class Spinner:
             sys.stdout.flush()
 
 
+WORDS = remedy.WORDS   # a fix runs only when the word shown is typed back: the same words here and on the page
+
+
+def field(label, text):
+    """One labelled line of the fix prompt, wrapped to the terminal so a narrow window stays readable."""
+    width = max(40, min(shutil.get_terminal_size((80, 24)).columns, 90) - 1)
+    return textwrap.fill(strip_control(str(text)), width, initial_indent=f"{label:<9}", subsequent_indent=" " * 9,
+                         break_long_words=False, break_on_hyphens=False)
+
+
 class Terminal:
     def __init__(self):
         self.spinner = Spinner()
         self.mid_line = False
+        self.who = os.environ.get("TS_OPERATOR", "").strip()[:32] or "someone at a terminal"   # for the record of fixes
 
     def _break(self):
         self.spinner.stop()
@@ -126,20 +142,53 @@ class Terminal:
         self._break()
         print(paint("33", f"! {text}"))
 
-    def approve(self, title, reason, command):
+    def progress(self, text):
+        """A line while a fix is watched. The counter after it says "watching", so a quiet screen is not a dead one."""
+        self._break()
+        print(paint("2", f"  {strip_control(text)}"))
+        self.spinner.start("watching")
+
+    def approve(self, title, reason, command, change=None):
         self._break()
         if not sys.stdin.isatty():  # piped input must never be able to answer yes
             print("A change needs approval, but no one is at a terminal. Skipped.")
             return False
-        print(paint("1;33", "\n== Approval needed =="))
-        print(f"Action:  {strip_control(title)}\nWhy:     {reason}\nCommand: {command}")
+        print(paint("1;33", "\n== Fix proposed =="))
+        print(field("Action:", title))
+        print(field("Why:", reason))
+        if change is not None:
+            for n, seen in enumerate(change.checked):
+                print(field("Checked:" if not n else "", seen))
+            if change.effect:
+                print(field("Effect:", change.effect))
+            print(field("Undo:", change.undo or f"none: {change.no_undo or 'nothing to put back'}"))
+        if change is not None and change.diff:   # an edit: the lines themselves, to read before the word
+            print("Diff:")
+            for row in change.diff:
+                code = "32" if row.startswith("+") and not row.startswith("+++") else "31" if row.startswith("-") and not row.startswith("---") \
+                    else "36" if row.startswith("@@") else "2"
+                print("  " + paint(code, strip_control(row)))
+            print(field("Writes:", command))
+        else:
+            print(f"Command: {command}")
+        word = remedy.word()
         try:
-            answer = input("Type yes to run it, anything else to skip: ")
+            answer = input(f"Type {paint('1;33', word)} to run it, anything else to skip: ")
         except EOFError:
             answer = ""
-        approved = answer.strip().lower() in ("y", "yes")
+        approved = remedy.typed(answer, word)
         print("Approved.\n" if approved else "Skipped. Nothing was changed.\n")
         return approved
+
+    def refused(self, title, why, instead):
+        self._break()
+        print(paint("1;33", "\n== Fix not offered =="))
+        print(field("Action:", title))
+        print(field("Refused:", why))
+        if instead:
+            print(field("Instead:", instead))
+        print()
+        self.spinner.start()
 
     def done(self):
         self._break()
@@ -159,6 +208,16 @@ def make_log(settings):
                 warned.append(True)
                 print(paint("31", f"! Cannot write the log in {settings.log_dir}: {e}. Actions are NOT being recorded."), file=sys.stderr)
     return write
+
+
+def fixes(settings, out=print):
+    """The record of fixes: from this host and, where the log folder is shared, from the others too."""
+    found = remedy.records(settings, most=15)
+    if not found:
+        out("No fix has been made yet.")
+        return
+    for record in reversed(found):  # oldest first, so the newest is next to the prompt
+        out(remedy.line(record))
 
 
 def chat(settings):
@@ -210,6 +269,16 @@ def chat(settings):
             case(settings, session, ui, log)
         elif question == "/traces" or question.startswith("/traces "):
             traces(settings, session, question.split()[1:], log)
+        elif question == "/fixes":
+            fixes(settings)
+        elif question == "/undo":
+            log("You asked to put back the last fix")
+            if not settings.allow_changes:
+                print("Changes are switched off here (allow-changes), so there is nothing to put back.")
+            else:
+                said = session.undo()
+                ui.spinner.stop()
+                print(said)
         else:
             ui.spinner.start()
             session.ask(question)
@@ -292,7 +361,8 @@ def report(settings, session, ui):
     if not text:
         return
     try:
-        print(f"Saved in the log folder: reports/{cases.save_report(settings, text)}")
+        name = cases.save_report(settings, text)
+        print(f"Report: {cases.report_title(text)}\nSaved in the log folder: reports/{name}")
     except OSError as e:
         print(paint("33", f"! Could not save the report: {e}"))
 

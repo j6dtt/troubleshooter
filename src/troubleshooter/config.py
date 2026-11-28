@@ -30,6 +30,10 @@ class Settings:
     tool_output_chars: int = 12_000
     allow_changes: bool = True
     protected_names: tuple = ()
+    fix_watch_minutes: float = 5   # after a fix runs, watch this long to say whether it helped
+    edit_dirs: tuple = ()          # folders in which an approved edit may change a file; empty = no file is ever edited
+    edit_code: bool = False        # also programs and scripts, not only settings files
+    edit_root: str = "/edit"       # where those folders are mounted read-write: /edit/apps for /apps
     file_roots: tuple = ("/apps2",)
     host_root: str = "/host"
     log_dir: str = "/logs"
@@ -53,6 +57,7 @@ class Settings:
     agent_port: int = 8001
     web_port: int = 9001
     web_show_model: bool = False  # show the model's name in the page's top bar
+    web_approvers: tuple = ()     # accounts that may approve a fix on the page; empty = the page looks only
     agent_key: str = field(default="", repr=False)
     tls_key: str = field(default="", repr=False)      # the private key, base64 of its PEM
     tls_cert: str = "/certs/troubleshooter-cert.pem"
@@ -79,6 +84,10 @@ def load():
         tool_output_chars=int(os.environ.get("TOOL_OUTPUT_CHARS", "12000")),
         allow_changes=_flag("ALLOW_CHANGES", "true"),
         protected_names=tuple(_list("PROTECTED_NAMES", "troubleshooter")),
+        fix_watch_minutes=float(os.environ.get("FIX_WATCH_MINUTES", "5") or 5),
+        edit_dirs=tuple("/" + d.strip("/") for d in _list("EDIT_DIRS") if d.strip("/")),
+        edit_code=_flag("EDIT_CODE", "off"),
+        edit_root=os.environ.get("EDIT_ROOT", "/edit"),
         file_roots=tuple(_list("FILE_ROOTS", "/apps2")),
         host_root=os.environ.get("HOST_ROOT", "/host"),
         log_dir=os.environ.get("LOG_DIR", "/logs"),
@@ -102,6 +111,7 @@ def load():
         agent_port=int(os.environ.get("AGENT_PORT", "8001") or 8001),
         web_port=int(os.environ.get("WEB_PORT", "9001") or 9001),
         web_show_model=_flag("WEB_SHOW_MODEL", "off"),
+        web_approvers=tuple(_list("WEB_APPROVERS")),
         agent_key=os.environ.get("AGENT_KEY", ""),
         tls_key=os.environ.get("TLS_KEY", ""),
         tls_cert=os.environ.get("TLS_CERT", "/certs/troubleshooter-cert.pem"),

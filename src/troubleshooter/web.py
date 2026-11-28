@@ -1,11 +1,17 @@
 """The web page, served by the hub over https.
 
-It looks and never changes anything: the fix tools are not offered here, so fixes stay in ./ts, where
-they run as the person typing. Everyone signs in with an account from .env (./ts user add NAME).
+Everyone signs in with an account from .env (./ts user add NAME), and everyone may look. A fix is made from
+the page only by an account named in web-approvers; with none named, the page looks only.
+
+A fix never runs because the model asked for it. In a trace the model can only prepare one: it is looked at
+and shown, and nothing changes. It runs when an approver opens it (it is looked at again, and a random word is
+made for that look) and sends that word back. Both steps are checked here, not in the browser.
 
   /                     the page (its files are in webpage.py)
   /api/login, /logout   sign in and out
   /api/chat...          one conversation per browser tab, read by the page as a list of events
+  /api/chat/ID/fix-review, fix-run   look at a prepared fix again, then run it on its word (approvers)
+  /api/fixes            the record of fixes: who approved what, and how it ended
   /api/health           what the watch sees, kept fresh in the background
   /api/changes          the timeline of what changed
   /api/library...       cases, runbooks and incident reports
@@ -22,7 +28,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from . import cases, config, history, hosts, tools, webpage
+from . import cases, config, history, hosts, remedy, tools, webpage
 from . import autotrace
 from .autotrace import AUTO, Chat, Health, AutoTrace, WAIT, cause_in  # noqa: F401  (tests use them here)
 from .engine import Session
@@ -61,7 +67,10 @@ class Site:
     """Everything the page's requests share."""
 
     def __init__(self, settings, log, health=None):
-        self.s = autotrace.fit(settings)  # the page looks only
+        self.s = autotrace.fit(settings)  # for everyone: look only
+        # For an approver: the fix tools too. On the page they only prepare a fix; see autotrace.Chat.
+        self.fix_s = autotrace.fit(settings, changes=True)
+        self.approvers = {n for n in settings.web_approvers if n in users(settings)} if settings.allow_changes else set()
         self.log = log
         self.sessions, self.chats, self.fails = {}, {}, {}
         self.lock = threading.Lock()
@@ -119,10 +128,53 @@ class Site:
                 del self.chats[old.id]
             for old in [c for c in idle if time.time() - c.used > SESSION_HOURS * 3600]:
                 self.chats.pop(old.id, None)
-        made = Chat(secrets.token_urlsafe(12), user, self.s, self.log)  # outside the lock: it reads kubeconfigs
+        mine = self.fix_s if user in self.approvers else self.s
+        made = Chat(secrets.token_urlsafe(12), user, mine, self.log)  # outside the lock: it reads kubeconfigs
         with self.lock:
             self.chats[made.id] = made
         return made
+
+    # --- fixes ---
+    def fix_records(self):
+        """The record of fixes: this host's and, where the log folder is not shared, each other host's own."""
+        found = {r["id"]: r for r in remedy.records(self.s, most=60)}
+
+        def other(host):
+            try:
+                rows = json.loads(hosts.ask(self.s, host, "_fixes", timeout=10)).get("fixes") or []
+                return [r for r in rows if isinstance(r, dict) and r.get("id") and r.get("host") == host]
+            except (hosts.Unreachable, ValueError, AttributeError):
+                return []
+        agents = self.health.box.agents
+        if agents:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for rows in pool.map(other, agents):
+                    for r in rows:
+                        found.setdefault(r["id"], r)
+        return sorted(found.values(), key=lambda r: r.get("time", 0), reverse=True)
+
+    def fixes(self, user):
+        found = self.fix_records()
+        back = remedy.can_undo(found) if user in self.approvers else set()
+        text = lambda v: mask(strip_control(str(v or "")))
+        return {"approver": user in self.approvers, "fixes": [
+            {"id": r["id"], "time": r.get("time", 0), "title": text(r.get("title")), "lane": text(r.get("lane")),
+             "by": text(r.get("by")), "via": text(r.get("via")), "ending": remedy.ending(r), "outcome": r.get("outcome", ""),
+             "detail": text(r.get("detail")), "undone": bool(r.get("undone")), "undone_by": text(r.get("undone_by")),
+             "puts_back": bool(r.get("puts_back")), "can_undo": r["id"] in back} for r in found[:30]]}
+
+    def review(self, user, chat, asked):
+        """An approver opens a fix: it is looked at again, and the answer carries the word for this look."""
+        if user not in self.approvers:
+            raise BadInput("Your account may look, but not approve a fix. Approvers are named in web-approvers.")
+        if asked.get("undo"):
+            found = self.fix_records()
+            record = next((r for r in found if r["id"] == str(asked["undo"])), None)
+            if not record or record["id"] not in remedy.can_undo(found):
+                raise BadInput("That fix can't be put back: it was put back already, a newer fix was made on the same "
+                               "thing, or it has nothing to put back.")
+            return chat.review(user, record=record)
+        return chat.review(user, n=int(asked.get("n") or 0))
 
     # --- the timeline ---
     def changes(self, hours):
@@ -262,8 +314,9 @@ class Site:
                        "saved": f"{name[:4]}-{name[4:6]}-{name[6:8]}", "find": text.lower()[:4000]} for host, name, text in found],
             "runbooks": [{"id": f"{host}/{app}", "title": app, "host": host, "status": status,
                           "find": f"{app} {host}".lower()} for host, app, status in self.health.box._runbooks()],
-            "reports": [{"id": name, "title": f"Incident report {name[:4]}-{name[4:6]}-{name[6:8]} {name[9:11]}:{name[11:13]}",
-                         "host": here, "find": name} for name in cases.reports(self.s)]}
+            "reports": [{"id": name, "title": title, "host": host or here,
+                         "saved": f"{name[:4]}-{name[4:6]}-{name[6:8]} {name[9:11]}:{name[11:13]}",
+                         "find": text.lower()[:4000]} for name, title, host, text in cases.report_rows(self.s)]}
 
     def document(self, kind, key):
         if kind == "cases":
@@ -290,6 +343,7 @@ def _handler(site):
 
     class Handler(hosts.Secure):
         timeout = WAIT + 35
+        body_read = True   # False while a POST's body is still unread
 
         # --- plumbing ---
         def _send(self, code, body, kind="application/json", extra=()):
@@ -307,6 +361,9 @@ def _handler(site):
                              "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
             for name, value in extra:
                 self.send_header(name, value)
+            if not self.body_read:  # refused before its body was read: close, or the body would be taken for the next request
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -322,6 +379,7 @@ def _handler(site):
             if not 0 <= size <= MOST_BODY:
                 raise ValueError("too large")
             found = json.loads(self.rfile.read(size) or b"{}")
+            self.body_read = True
             if not isinstance(found, dict):
                 raise ValueError("not an object")
             return found
@@ -332,6 +390,7 @@ def _handler(site):
 
         # --- requests ---
         def do_GET(self):
+            self.body_read = True
             try:
                 parts, query = self._path()
                 if not parts:
@@ -358,7 +417,9 @@ def _handler(site):
                 box = site.health.box
                 return self._send(200, {
                     "user": user, "host": box.here, "model": s.llm_model if s.web_show_model else "", "kubernetes": bool(box.clusters),
-                    "hosts": [box.here, *box.agents], "contexts": list(box.clusters)})
+                    "hosts": [box.here, *box.agents], "contexts": list(box.clusters), "approver": user in site.approvers})
+            if parts == ["fixes"]:
+                return self._send(200, site.fixes(user))
             if parts == ["health"]:
                 return self._send(200, {**site.health.state(), "contexts": list(site.health.box.clusters)})
             if parts == ["container"]:
@@ -389,6 +450,7 @@ def _handler(site):
                     after = max(0, int(query.get("after", "0")))
                     rows, busy = chat.since(after)
                     return self._send(200, {"events": rows, "next": after + len(rows), "busy": busy,
+                                            "now": round(time.time(), 1),  # this host's clock: the page's may differ
                                             "context": chat.session.box.active, "auto": chat.user == AUTO})
                 if parts[2] == "step" and len(parts) == 4:
                     text = chat.outputs.get(int(parts[3]))
@@ -396,6 +458,7 @@ def _handler(site):
             self._send(404, {"error": "Not found."})
 
         def do_POST(self):
+            self.body_read = False
             try:
                 parts, _ = self._path()
                 # A page on another site can't set this header, so it can't act for a signed-in person.
@@ -438,8 +501,18 @@ def _handler(site):
                     return self._send(404, {"error": "That conversation is gone. Start a new one."})
                 what = parts[2]
                 if what == "stop":
-                    chat.stopped = chat.busy
+                    chat.stop()
                     return self._send(200, {"ok": True})
+                if what in ("fix-review", "fix-run"):
+                    try:
+                        if what == "fix-review":
+                            return self._send(200, site.review(user, chat, asked))
+                        if user not in site.approvers:
+                            raise BadInput("Your account may look, but not approve a fix. Approvers are named in web-approvers.")
+                        chat.decide(user, str(asked.get("token", "")), str(asked.get("word", ""))[:40])
+                        return self._send(200, {"ok": True})
+                    except BadInput as e:
+                        return self._send(409, {"error": str(e)})
                 if what == "save-case":
                     name = cases.save(s, str(asked.get("text", "")), chat.session.box.active or "")
                     chat.log(f"You saved a case: {name}")
@@ -483,4 +556,10 @@ def serve(settings, log=lambda line: None, health=None):
     cert = "your own certificate" if hosts.own_web_cert(settings) else "the certificate ./ts setup made, so browsers warn"
     print(f"The web page: https://{socket.gethostname()}:{settings.web_port}  ({len(users(settings))} account(s), "
           f"{len(config.agents(settings))} other host(s), {cert})", flush=True)
+    unknown = [n for n in settings.web_approvers if n not in users(settings)]
+    print("Fixes from the page: " + (
+        "off, because changes are switched off (allow-changes)." if not settings.allow_changes else
+        f"{', '.join(sorted(site.approvers))} may approve them." if site.approvers else
+        "off: no account is named in web-approvers, so the page looks only.")
+        + (f" Not an account, so ignored: {', '.join(unknown)}." if unknown else ""), flush=True)
     hosts.serve(settings, _handler(site), settings.web_port, web=True)

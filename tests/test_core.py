@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from unittest import mock
 
-from troubleshooter import anonymize, autotrace, cases, cli, config, engine, history, hosts, launcher, learn, links, llm, tools, watch, web, webpage
+from troubleshooter import anonymize, autotrace, cases, cli, config, engine, history, hosts, launcher, learn, links, llm, remedy, tools, watch, web, webpage
 from troubleshooter.config import Settings
 from troubleshooter.redact import clean, mask, strip_control
 from troubleshooter.run import run
@@ -96,11 +96,12 @@ class Arguments(unittest.TestCase):
 
     def test_active_context_is_the_default(self):
         box = tools.Toolbox(Settings(), clusters=TWO)
-        self.assertIn("ctx-a", box.k8s_delete_pod(None, "p", "n").argv)
-        with self.assertRaises(tools.BadInput):
-            box.k8s_delete_pod("nosuch", "p", "n")
-        self.assertIn("ctx-b", box.k8s_delete_pod("b", "p", "n").argv)
-        self.assertIn("cluster b", box.k8s_delete_pod("b", "p", "n").title)
+        with World(objects=[load("deployments", "web", ns="n"), rs(ns="n"), owned("p", ns="n")]).on():
+            self.assertIn("ctx-a", box.k8s_delete_pod(None, "p", "n").argv)
+            with self.assertRaises(tools.BadInput):
+                box.k8s_delete_pod("nosuch", "p", "n")
+            self.assertIn("ctx-b", box.k8s_delete_pod("b", "p", "n").argv)
+            self.assertIn("cluster b", box.k8s_delete_pod("b", "p", "n").title)
 
     def test_switching_context(self):
         box = tools.Toolbox(Settings(), clusters=TWO)
@@ -113,7 +114,8 @@ class Arguments(unittest.TestCase):
     def test_context_namespace_is_the_default(self):
         c = {"me": tools.Cluster("me", "", "me", server="http://x", namespace="team1")}
         box = tools.Toolbox(Settings(), clusters=c)
-        self.assertIn("team1", box.k8s_delete_pod(None, "p", None).argv)
+        with World(objects=[load("deployments", "web", ns="team1"), rs(ns="team1"), owned("p", ns="team1")]).on():
+            self.assertIn("team1", box.k8s_delete_pod(None, "p", None).argv)
 
     def test_proxies_read_from_the_launcher(self):
         with mock.patch.dict(os.environ, {"KUBE_PROXIES": "a:b|1234|team1;c|99|", "KUBE_CURRENT": "c"}):
@@ -241,16 +243,23 @@ class PastedText(unittest.TestCase):
 
 
 class UI:
+    who = "pat"
+
     def __init__(self, approve=False):
         self.answer, self.asked, self.notices, self.steps = approve, [], [], []
+        self.changes, self.refusals = [], []
 
     def text(self, t): pass
     def step(self, t): self.steps.append(t)
     def notice(self, t): self.notices.append(t)
 
-    def approve(self, title, reason, command):
+    def approve(self, title, reason, command, change=None):
         self.asked.append(command)
+        self.changes.append(change)
         return self.answer
+
+    def refused(self, title, why, instead):
+        self.refusals.append((title, why, instead))
 
 
 def call(tool, **args):
@@ -258,40 +267,289 @@ def call(tool, **args):
         {"id": "1", "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]}
 
 
+class World:
+    """A pretend Docker host and cluster. It answers the commands the fix tools run, changes its state when one
+    of them changes something, and remembers those in `ran`. Used in place of run()."""
+
+    def __init__(self, containers=(), objects=(), services=None, deny=()):
+        self.containers = {c["Name"].lstrip("/"): c for c in containers}
+        self.objects = {(kind, (o["metadata"].get("namespace") or ""), o["metadata"]["name"]): o for kind, o in objects}
+        self.services = dict(services or {})    # name -> {"replicas": n or None for global, "running": n, "update": ""}
+        self.deny = set(deny)                   # what the cluster refuses: "delete", "scale", "patch"
+        self.ran, self.asked = [], []           # commands that changed something; every command
+        self.after = {}                         # container -> the state a start or restart leaves it in
+        self.fail = set()                       # commands (first two words) that fail when run
+
+    def __call__(self, argv, timeout=30, parsed=False):
+        self.asked.append(list(argv))
+        if argv[0] == "docker":
+            return self.docker(argv[1:])
+        if argv[0] == "kubectl":
+            return self.kubectl(argv[6:])
+        return reply(True, "")
+
+    def docker(self, a):
+        if a[:3] == ["inspect", "--type", "container"] and len(a) > 4:
+            return reply(True, json.dumps([self.containers[n] for n in a[3:] if n in self.containers]))
+        if a[:3] == ["inspect", "--type", "container"]:
+            c = self.containers.get(a[3])
+            return reply(True, json.dumps([c])) if c else reply(False, f"Error response from daemon: No such container: {a[3]}")
+        if a[:2] == ["ps", "--format"]:
+            return reply(True, "\n".join(n for n, c in self.containers.items() if c["State"]["Status"] == "running"))
+        if a[0] in ("restart", "start", "stop") and len(a) == 2:
+            self.ran.append(["docker", *a])
+            if " ".join(a[:1]) in self.fail:
+                return reply(False, f"Error response from daemon: cannot {a[0]} container {a[1]}")
+            state = self.containers[a[1]]["State"]
+            state["Status"] = "exited" if a[0] == "stop" else self.after.get(a[1], "running")
+            return reply(True, a[1])
+        if a[:2] == ["ps", "-a"]:
+            return reply(True, "\n".join(json.dumps({
+                "Names": n, "State": c["State"]["Status"], "Image": "img",
+                "Status": "Up 2 minutes" if c["State"]["Status"] == "running" else f"Exited ({c['State'].get('ExitCode', 0)}) 1 minute ago"})
+                for n, c in self.containers.items()))
+        if a[0] == "info":
+            return reply(True, "inactive false")
+        if a[:2] == ["service", "inspect"]:
+            v = self.services.get(a[2])
+            if v is None:
+                return reply(False, f"Error: no such service: {a[2]}")
+            if "--format" in a:
+                return reply(True, v.get("update", ""))
+            mode = {"Global": {}} if v["replicas"] is None else {"Replicated": {"Replicas": v["replicas"]}}
+            return reply(True, json.dumps([{"Spec": {"Name": a[2], "Mode": mode, "UpdateConfig": v.get("config", {})},
+                                            "UpdateStatus": {"State": v.get("update", "")}}]))
+        if a[:2] == ["service", "ls"]:
+            return reply(True, "\n".join(f"{n} {v.get('running', v['replicas'])}/{v['replicas']}" for n, v in self.services.items()))
+        if a[:2] == ["service", "scale"]:
+            self.ran.append(["docker", *a])
+            name, count = a[-1].split("=")
+            self.services[name].update(replicas=int(count), running=int(count))
+            return reply(True, "scaled")
+        if a[:2] == ["service", "update"]:
+            self.ran.append(["docker", *a])
+            return reply(True, a[-1])
+        return reply(True, "")
+
+    def kubectl(self, a):
+        def flag(name):
+            return a[a.index(name) + 1] if name in a else None
+        ns, dry = flag("-n") or "", "--dry-run=server" in a
+        if a[:2] == ["get", "--raw"]:   # only asked to tell a Supervisor from a workload cluster: this is no Supervisor
+            return reply(False, "Error from server (NotFound): the server could not find the requested resource")
+        if a[0] == "get":
+            words = [x for i, x in enumerate(a[1:], 1) if not x.startswith("-") and a[i - 1] not in ("-n", "-o", "-l")]
+            kind = {"pod": "pods", "replicaset": "replicasets"}.get(words[0], words[0])
+            if len(words) > 1:
+                o = self.objects.get((kind, ns, words[1]))
+                return reply(True, json.dumps(o)) if o else reply(False, f'Error from server (NotFound): {kind} "{words[1]}" not found')
+            want = dict(x.split("=") for x in (flag("-l") or "").split(",") if x)
+            items = [o for (k, n, _), o in self.objects.items() if k == kind and (not ns or n == ns)
+                     and all((o["metadata"].get("labels") or {}).get(x) == y for x, y in want.items())]
+            return reply(True, json.dumps({"items": items}))
+        if a[:2] == ["auth", "can-i"]:
+            return reply(False, "no") if a[2] in self.deny else reply(True, "yes")
+        if a[0] in ("delete", "scale") and a[0] in self.deny:
+            return reply(False, f"Error from server (Forbidden): this login cannot {a[0]} that in namespace {ns}")
+        if a[0] == "delete":
+            if not dry:
+                self.ran.append(["kubectl", *a])
+                self.objects.pop(("pods", ns, a[2]), None)
+            return reply(True, f'pod "{a[2]}" deleted' + (" (server dry run)" if dry else ""))
+        if a[0] == "scale":
+            kind, name = a[1].split("/")
+            count = int(next(x for x in a if x.startswith("--replicas=")).split("=")[1])
+            if not dry:
+                self.ran.append(["kubectl", *a])
+                o = self.objects[(kind, ns, name)]
+                o["spec"]["replicas"] = count
+                o["status"].update(readyReplicas=count, updatedReplicas=count)
+            return reply(True, "scaled" + (" (server dry run)" if dry else ""))
+        if a[:2] == ["rollout", "restart"]:
+            self.ran.append(["kubectl", *a])
+            return reply(True, "restarted")
+        if a[:2] == ["rollout", "undo"]:
+            if "rollout" in self.deny:
+                return reply(False, "error: failed restoring revision: admission webhook denied the request: change freeze")
+            kind, name = a[2].split("/")
+            to = next(x for x in a if x.startswith("--to-revision=")).split("=")[1]
+            if not dry:
+                self.ran.append(["kubectl", *a])
+                o = self.objects[(kind, ns, name)]
+                sets = [s for (k, n, _), s in self.objects.items() if k == "replicasets" and n == ns
+                        and any(r.get("uid") == o["metadata"]["uid"] for r in s["metadata"].get("ownerReferences") or [])]
+                top = str(max(int(s["metadata"]["annotations"][tools.REVISION]) for s in sets) + 1)
+                then = next(s for s in sets if s["metadata"]["annotations"][tools.REVISION] == to)
+                template = json.loads(json.dumps(then["spec"]["template"]))
+                template["metadata"]["labels"].pop("pod-template-hash", None)
+                o["spec"]["template"] = template
+                o["metadata"]["annotations"][tools.REVISION] = then["metadata"]["annotations"][tools.REVISION] = top
+                for (k, n, _), pod in list(self.objects.items()):   # the pods of the version left behind are taken away
+                    if k == "pods" and n == ns and (pod["metadata"].get("labels") or {}).get("pod-template-hash") not in (
+                            None, then["metadata"]["labels"]["pod-template-hash"]):
+                        del self.objects[(k, n, pod["metadata"]["name"])]
+                o["status"].update(readyReplicas=o["spec"]["replicas"], updatedReplicas=o["spec"]["replicas"])
+            return reply(True, "rolled back" + (" (server dry run)" if dry else ""))
+        if a[0] in ("cordon", "uncordon"):
+            if a[0] in self.deny:
+                return reply(False, f'Error from server (Forbidden): nodes "{a[1]}" is forbidden')
+            if not dry:
+                self.ran.append(["kubectl", *a])
+                spec = self.objects[("nodes", "", a[1])]["spec"]
+                spec["unschedulable"] = a[0] == "cordon"
+                spec["taints"] = [x for x in spec.get("taints") or [] if x["key"] != tools.UNSCHEDULABLE] + (
+                    [{"key": tools.UNSCHEDULABLE, "effect": "NoSchedule", "timeAdded": kube_time(0)}] if a[0] == "cordon" else [])
+            return reply(True, f"node/{a[1]} {a[0]}ed" + (" (server dry run)" if dry else ""))
+        return reply(True, "")
+
+    def on(self):
+        """Patch every place a fix tool or the fix module runs a command."""
+        stack = contextlib.ExitStack()
+        for module in (tools, remedy):
+            stack.enter_context(mock.patch.object(module, "run", self))
+        return stack
+
+
+def box_of(name, state="running", code=0, oom=False, labels=None, health=None, restarts=0):
+    """A container as docker inspect shows it."""
+    st = {"Status": state, "ExitCode": code, "OOMKilled": oom}
+    if health:
+        st["Health"] = {"Status": health}
+    return {"Id": (name * 12)[:12] + "0" * 52, "Name": "/" + name, "RestartCount": restarts, "State": st,
+            "Config": {"Labels": labels or {}}, "HostConfig": {"RestartPolicy": {"Name": "no"}}}
+
+
+def load(kind, name, want=3, ready=None, ns="shop", new=None, spec=None, generation=1, seen=None):
+    """A deployment, statefulset or daemonset. ready: pods ready; new: pods on the newest version."""
+    ready = want if ready is None else ready
+    new = want if new is None else new
+    status = {"observedGeneration": generation if seen is None else seen}
+    if kind == "daemonsets":
+        status.update(desiredNumberScheduled=want, numberReady=ready, updatedNumberScheduled=new)
+        body = {}
+    else:
+        status.update(readyReplicas=ready, updatedReplicas=new)
+        body = {"replicas": want}
+    return kind, {"metadata": {"name": name, "namespace": ns, "uid": f"uid-{name}", "generation": generation},
+                  "spec": {**body, "selector": {"matchLabels": {"app": name}}, **(spec or {})}, "status": status}
+
+
+def owned(name, owner=("ReplicaSet", "web-abc"), ready=True, ns="shop", app="web", waiting=None):
+    """A pod with a controller. owner=None: a bare pod."""
+    state = {"waiting": {"reason": waiting}} if waiting else {"running": {}}
+    meta = {"name": name, "namespace": ns, "uid": f"uid-{name}", "labels": {"app": app}}
+    if owner:
+        meta["ownerReferences"] = [{"kind": owner[0], "name": owner[1], "controller": True}]
+    return "pods", {"metadata": meta, "spec": {},
+                    "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                               "containerStatuses": [{"name": "app", "ready": ready, "restartCount": 0, "state": state}]}}
+
+
+def rs(name="web-abc", deployment="web", ns="shop"):
+    return "replicasets", {"metadata": {"name": name, "namespace": ns,
+                                        "ownerReferences": [{"kind": "Deployment", "name": deployment, "controller": True}]}}
+
+
+def kube_time(ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+
+
+def template(image, env=None, restarted=None, args=None, app="web"):
+    """A pod template. restarted: the time a rolling restart wrote into it."""
+    box = {"name": "app", "image": image, "env": [{"name": k, "value": v} for k, v in (env or {}).items()]}
+    if args:
+        box["args"] = list(args)
+    meta = {"labels": {"app": app}}
+    if restarted:
+        meta["annotations"] = {"kubectl.kubernetes.io/restartedAt": restarted}
+    return {"metadata": meta, "spec": {"containers": [box]}}
+
+
+def versions(*templates, name="web", ns="shop", ready=3, new=None, spec=None, marks=None, made=None, owner=None):
+    """A deployment and a replicaset for each of its versions, oldest first: the last one runs now.
+    made: how long ago each first ran, in seconds; marks: labels put on the deployment by whatever keeps it."""
+    kind, d = load("deployments", name, want=3, ready=ready, ns=ns, new=new,
+                   spec={"template": json.loads(json.dumps(templates[-1])), **(spec or {})})
+    d["metadata"].update(annotations={tools.REVISION: str(len(templates))}, labels=dict(marks or {}))
+    if owner:
+        d["metadata"]["ownerReferences"] = [{"kind": owner[0], "name": owner[1], "controller": True}]
+    out = [(kind, d)]
+    for n, body in enumerate(templates, 1):
+        kept = json.loads(json.dumps(body))
+        kept["metadata"]["labels"]["pod-template-hash"] = f"h{n}"
+        out.append(("replicasets", {
+            "metadata": {"name": f"{name}-h{n}", "namespace": ns, "labels": {"app": name, "pod-template-hash": f"h{n}"},
+                         "annotations": {tools.REVISION: str(n)},
+                         "creationTimestamp": kube_time((made or [(len(templates) - n + 1) * 86400] * len(templates))[n - 1]),
+                         "ownerReferences": [{"kind": "Deployment", "name": name, "uid": d["metadata"]["uid"], "controller": True}]},
+            "spec": {"template": kept}}))
+    return out
+
+
+def node(name="n1", cordoned=3 * 86400, ready="True", pressure=(), taints=(), by="kubectl", marks=None, timed=True):
+    """A node. cordoned: how long ago, in seconds, or None for a node that takes pods; by: what set that."""
+    spec, fields = {}, []
+    if cordoned is not None:
+        spec = {"unschedulable": True, "taints": [{"key": tools.UNSCHEDULABLE, "effect": "NoSchedule",
+                                                   **({"timeAdded": kube_time(cordoned)} if timed else {})}]}
+        if by:
+            fields = [{"manager": by, "time": kube_time(cordoned), "fieldsV1": {"f:spec": {"f:unschedulable": {}}}}]
+    spec.setdefault("taints", []).extend({"key": k, "effect": "NoSchedule"} for k in taints)
+    found = [{"type": "Ready", "status": ready}] + [{"type": k, "status": "True"} for k in pressure]
+    return "nodes", {"metadata": {"name": name, "uid": f"uid-{name}", "annotations": dict(marks or {}), "managedFields": fields},
+                     "spec": spec, "status": {"conditions": found}}
+
+
+def waiting_pod(name, ns="shop"):
+    """A pod no node fits."""
+    return "pods", {"metadata": {"name": name, "namespace": ns, "uid": f"uid-{name}", "labels": {}}, "spec": {},
+                    "status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}}
+
+
+def machine(name, phase="Running", going=False, ns="team-a"):
+    meta = {"name": name, "namespace": ns, "labels": {}}
+    if going:
+        meta["deletionTimestamp"] = kube_time(60)
+    return tools.VKS_KINDS["machines"], {"metadata": meta, "status": {"phase": phase, "nodeRef": {"name": name}}}
+
+
+def shop(ready=3, **more):
+    """Deployment web with its replica set and one pod, web-1."""
+    return [load("deployments", "web", ready=ready, **more), rs(), owned("web-1")]
 
 
 class Gate(unittest.TestCase):
     def go(self, replies, ui, **kw):
-        s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", **kw)
+        s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", log_dir=tempfile.mkdtemp(), fix_watch_minutes=0, **kw)
         it = iter(replies)
         sess = engine.Session(s, ui)
-        with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")), \
-                mock.patch.object(engine, "run") as ran:
-            ran.return_value = mock.Mock(ok=True, text="ok")
+        world = World([box_of("web"), box_of("troubleshooter")])
+        with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")), world.on():
             sess.ask("q")
-        return sess, ran
+        return sess, world
 
     def done(self):
         return {"role": "assistant", "content": "finished"}
 
     def test_declined_change_never_runs(self):
         ui = UI(False)
-        sess, ran = self.go([call("docker_restart", container="web", reason="r"), self.done()], ui)
+        sess, world = self.go([call("docker_restart", container="web", reason="r"), self.done()], ui)
         self.assertEqual(ui.asked, ["docker restart web"])
-        ran.assert_not_called()
+        self.assertEqual(world.ran, [])
         self.assertIn("declined", [m for m in sess.messages if m["role"] == "tool"][0]["content"])
+        self.assertEqual(remedy.records(sess.s), [])
 
     def test_approved_change_runs_exactly(self):
         ui = UI(True)
-        _, ran = self.go([call("docker_restart", container="web", reason="r"), self.done()], ui)
-        ran.assert_called_once_with(["docker", "restart", "web"], timeout=90)
+        _, world = self.go([call("docker_restart", container="web", reason="r"), self.done()], ui)
+        self.assertEqual(world.ran, [["docker", "restart", "web"]])
 
     def test_protected_never_reaches_approval(self):
         ui = UI(True)
-        _, ran = self.go([call("docker_stop", container="troubleshooter", reason="r"), self.done()],
-                         ui, protected_names=("troubleshooter",))
+        _, world = self.go([call("docker_stop", container="troubleshooter", reason="r"), self.done()],
+                           ui, protected_names=("troubleshooter",))
         self.assertEqual(ui.asked, [])
-        ran.assert_not_called()
+        self.assertEqual(world.asked, [])
 
     def test_bad_calls_return_errors_to_the_model(self):
         ui = UI()
@@ -1244,6 +1502,59 @@ class Report(unittest.TestCase):
         self.assertIn("SUMMARY\nrelay exited.", text)
         self.assertIn("Check it before passing it on", text)
 
+    def test_a_report_is_named_after_the_problem_as_a_case_is(self):
+        s = Settings(llm_model="m", log_dir=tempfile.mkdtemp(), runbook_dir=tempfile.mkdtemp(), web_users="a:x")
+        self.assertIn("First line: TITLE:", engine.REPORT)
+        text = "TITLE: web-1 down on host-02: killed for memory after image 2.4.1\nSUMMARY\nweb-1 was down. token=abcdef123456\nCAUSE\nmemory"
+        name = cases.save_report(s, text)
+        self.assertRegex(name, r"^\d{8}-\d{6}-web-1-down-on-host-02-killed-for-memory-after-imag\.md$")
+        saved = cases.read_report(s, name)
+        self.assertTrue(saved.startswith("# web-1 down on host-02: killed for memory after image 2.4.1\nIncident report\nHost: "))
+        self.assertEqual(saved.count("web-1 down on host-02: killed"), 1)   # the name is at the top once, not twice
+        self.assertIn("SUMMARY\nweb-1 was down.", saved)
+        self.assertNotIn("abcdef123456", saved)
+        self.assertEqual(cases.report_title(saved), "web-1 down on host-02: killed for memory after image 2.4.1")
+        for said, want in (("**TITLE:** `relay` restarts every minute", "relay restarts every minute"),
+                           ("Here is the report.\n\nTITLE: db volume full on host-03\n\nSUMMARY\nx", "db volume full on host-03"),
+                           ("## Title: Swarm node edge-3 Down\nSUMMARY\nx", "Swarm node edge-3 Down")):
+            self.assertEqual(cases.report_title(said), want)
+
+    def test_a_report_made_before_reports_had_names_is_named_from_its_summary(self):
+        s = Settings(llm_model="m", log_dir=tempfile.mkdtemp(), runbook_dir=tempfile.mkdtemp(), web_users="a:x")
+        os.makedirs(os.path.join(s.log_dir, "reports"))
+        old = ("Incident report\nHost: host-07\nMade: 2026-11-27 20:26, by the model m from a troubleshooter chat. Check it "
+               "before passing it on.\n\nSUMMARY\nedge-3 was shown as Down in the swarm on host-07.\nIt is unreachable.\n\nTIMELINE\nx\n")
+        with open(os.path.join(s.log_dir, "reports", "20261127-202641.md"), "w") as f:
+            f.write(old)
+        self.assertEqual(cases.report_title(old), "edge-3 was shown as Down in the swarm on host-07")
+        self.assertEqual(cases.report_title("Incident report\nHost: h\n\nnothing with headings"), "Incident report")
+        long = cases.report_title("SUMMARY\n" + "the relay container kept restarting " * 9)
+        self.assertLessEqual(len(long), 111)
+        self.assertTrue(long.endswith("…"))
+        cases.save_report(s, "SUMMARY\nall fine")                        # the model forgot the title line: still named
+        with mock.patch.object(web.AutoTrace, "_work", lambda self: None):
+            rows = web.Site(s, lambda line: None).library()["reports"]
+        self.assertEqual(sorted(r["title"] for r in rows), ["all fine", "edge-3 was shown as Down in the swarm on host-07"])
+        byname = {r["title"]: r for r in rows}
+        self.assertEqual((byname["edge-3 was shown as Down in the swarm on host-07"]["host"], byname["edge-3 was shown as Down in the swarm on host-07"]["saved"]),
+                         ("host-07", "2026-11-27 20:26"))
+        self.assertIn("unreachable", byname["edge-3 was shown as Down in the swarm on host-07"]["find"])   # Find looks in the text too
+        self.assertFalse(any("Incident report 20" in r["title"] for r in rows))
+        for bad in ("../x.md", "20261127-202641-../../x.md", "20261127-202641-UPPER.md", "x.md", "20261127-202641-.md"):
+            self.assertIsNone(cases.read_report(s, bad), bad)
+
+    def test_the_page_says_where_the_report_went_by_its_name(self):
+        s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", log_dir=tempfile.mkdtemp())
+        chat = autotrace.Chat("c1", "alice", s, lambda line: None)
+        chat.session.messages += [{"role": "user", "content": "why?"}, call("docker_list"),
+                                  {"role": "tool", "tool_call_id": "1", "content": "relay Exited (1)"}]
+        reply = {"role": "assistant", "content": "TITLE: relay exited with code 1\nSUMMARY\nrelay exited."}
+        with mock.patch.object(llm, "chat", lambda *a, **k: (reply, "stop")):
+            chat.report()
+        saved = [e["d"] for e in chat.events if e["t"] == "saved"][0]
+        self.assertIn("Saved in the Library, under Reports: relay exited with code 1", saved)
+        self.assertRegex(saved, r"\(reports/\d{8}-\d{6}-relay-exited-with-code-1\.md\)$")
+
 
 NOTE = """TITLE: web pods crash after rollout: missing PAYMENT_URL
 SYMPTOM
@@ -1451,8 +1762,9 @@ class SupervisorIsNotChanged(unittest.TestCase):
     def test_fix_tools_refuse_a_supervisor(self):
         box = tools.Toolbox(Settings(), clusters={"work": tools.Cluster("work", "", "work"), "super": tools.Cluster("super", "", "super")})
         box.roles = {"work": "workload", "super": "supervisor"}
+        self.addCleanup(World(objects=shop()).on().close)
         for change in (lambda c: box.k8s_delete_pod(c, "web-1", "shop"), lambda c: box.k8s_restart(c, "deployments", "web", "shop"),
-                       lambda c: box.k8s_scale(c, "deployments", "web", "shop", 3)):
+                       lambda c: box.k8s_scale(c, "deployments", "web", "shop", 5)):
             self.assertIsInstance(change("work"), tools.Change)
             with self.assertRaises(tools.BadInput) as e:
                 change("super")
@@ -1504,12 +1816,14 @@ class Roles(unittest.TestCase):
         with patch:
             self.assertEqual(config.role(s), "alone")
 
-    def test_only_the_hub_gets_a_host_choice_and_never_on_fix_or_cluster_tools(self):
+    def test_only_the_hub_gets_a_host_choice_and_never_on_cluster_tools(self):
         patch, s = on("host-01", hub_host="host-01", agent_hosts=("host-02",))
         with patch:
             box = tools.Toolbox(s, clusters=ONE)
         self.assertEqual(box.tools["docker_logs"].params["host"].enum, ("host-01", "host-02"))
-        for name in ("docker_restart", "k8s_get", "vks_cluster_health", "past_cases", "k8s_contexts"):
+        for name in tools.HOST_FIXES:                                    # a host's own Docker and Swarm can be fixed from the hub
+            self.assertEqual(box.tools[name].params["host"].enum, ("host-01", "host-02"))
+        for name in ("k8s_get", "k8s_delete_pod", "k8s_restart", "k8s_scale", "vks_cluster_health", "past_cases", "k8s_contexts"):
             self.assertNotIn("host", box.tools[name].params)
         self.assertEqual(box.tools["read_runbook"].params["host"].enum, ())  # its own argument: whose runbook
         patch, s = on("host-02", hub_host="host-01", agent_hosts=("host-02",))
@@ -1565,7 +1879,8 @@ class Roles(unittest.TestCase):
         with patch:
             sess = engine.Session(s, UI())
         self.assertIn("You are on the hub host host-01", sess.messages[0]["content"])
-        self.assertIn("You can only change things on host-01", sess.messages[0]["content"])
+        self.assertIn("The Docker and Swarm fix tools take host too", sess.messages[0]["content"])
+        self.assertIn("Kubernetes fixes always go from host-01", sess.messages[0]["content"])
 
 
 class AgentAnswers(unittest.TestCase):
@@ -1908,10 +2223,10 @@ class Page(unittest.TestCase):
                     break
                 time.sleep(0.01)
         kinds = [e["t"] for e in rows]
-        self.assertEqual(kinds, ["ask", "step", "result", "text", "done"])
-        self.assertEqual(rows[1]["d"], "Listed containers")
+        self.assertEqual(kinds, ["ask", "turn", "step", "result", "turn", "text", "done"])
+        self.assertEqual(rows[2]["d"], "Listed containers")
         self.assertIn("web Exited", chat.outputs[1])
-        self.assertEqual(chat.since(3)[0][0]["d"], "web is **down**.")
+        self.assertEqual(chat.since(5)[0][0]["d"], "web is **down**.")
         self.assertTrue(any("[page, alice] You asked: why is web down?" in line for line in self.logged))
 
     def test_only_one_answer_at_a_time_and_stop_ends_it(self):
@@ -2899,6 +3214,1976 @@ class Login(unittest.TestCase):
         self.assertIn('lines[-1]["expires"]', inspect.getsource(watch))
         self.assertIn("login ends in", webpage.JS)
         self.assertIn('id="top-login"', webpage.INDEX)
+
+
+class Ticks:
+    """Time for the watch tests: sleeping moves the clock and nothing waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+
+class FixChecks(unittest.TestCase):
+    """Each fix looks first, and says what it saw, what it costs and how to put it back."""
+
+    def box(self, world, clusters=None, **settings):
+        self.addCleanup(world.on().close)
+        return tools.Toolbox(Settings(**settings), clusters=ONE if clusters is None else clusters)
+
+    def refused(self, fn, *words):
+        with self.assertRaises(tools.Refused) as e:
+            fn()
+        for word in words:
+            self.assertIn(word, str(e.exception))
+        return e.exception
+
+    # --- Docker ---
+    def test_restart_of_a_stopped_container_says_what_it_saw_and_can_be_put_back(self):
+        box = self.box(World([box_of("web", "exited", 137, oom=True)]))
+        change = box.docker_restart("web")
+        self.assertEqual(change.argv, ["docker", "restart", "web"])
+        self.assertIn("exited with exit code 137, killed for memory", change.checked[0])
+        self.assertIn("starts it again", change.effect)
+        self.assertIn("docker stop web", change.undo)
+        self.assertEqual((change.kind, change.name, change.lane), ("docker_restart", "web", box.here))
+
+    def test_restart_of_a_running_container_says_the_downtime_and_that_it_cannot_be_undone(self):
+        change = self.box(World([box_of("web")])).docker_restart("web")
+        self.assertIn("down for a moment", change.effect)
+        self.assertEqual(change.undo, "")
+        self.assertIn("can't be undone", change.no_undo)
+
+    def test_a_missing_container_is_refused(self):
+        self.refused(lambda: self.box(World()).docker_restart("ghost"), "there is no container ghost")
+
+    def test_start_and_stop_refuse_what_would_do_nothing(self):
+        box = self.box(World([box_of("up"), box_of("down", "exited", 1)]))
+        self.refused(lambda: box.docker_start("up"), "already running")
+        self.refused(lambda: box.docker_stop("down"), "nothing to stop")
+        self.assertEqual(box.docker_start("down").undo, "docker stop down")
+        self.assertEqual(box.docker_stop("up").undo, "docker start up")
+        self.assertIn("down until it is started again", box.docker_stop("up").effect)
+
+    def test_a_swarm_task_is_left_to_swarm(self):
+        box = self.box(World([box_of("web.1.x", labels={"com.docker.swarm.service.name": "web"})]))
+        e = self.refused(lambda: box.docker_restart("web.1.x"), "Swarm service web")
+        self.assertIn("Swarm service web", e.instead)
+
+    def test_container_watch_tells_running_from_dying(self):
+        world = World([box_of("web", "exited", 1)])
+        probe = self.box(world).docker_restart("web").probe
+        world.containers["web"]["State"]["Status"] = "running"
+        self.assertEqual(probe()[0], "ok")
+        world.containers["web"]["RestartCount"] = 2          # Docker's own restart policy brought it back twice
+        state, text = probe()
+        self.assertEqual(state, "bad")
+        self.assertIn("restarted it 2 more times", text)
+        world.containers["web"]["State"]["Status"] = "exited"
+        self.assertEqual(probe()[0], "bad")
+        world.containers["web"]["State"].update(Status="running", Health={"Status": "starting"})
+        world.containers["web"]["RestartCount"] = 0
+        self.assertEqual(probe()[0], "wait")
+
+    def test_a_stopped_container_that_stays_stopped_is_what_was_asked(self):
+        world = World([box_of("web")])
+        probe = self.box(world).docker_stop("web").probe
+        world.containers["web"]["State"]["Status"] = "exited"
+        self.assertEqual(probe()[0], "ok")
+
+    # --- Swarm ---
+    def test_swarm_scale_looks_first(self):
+        world = World(services={"web": {"replicas": 3}, "agent": {"replicas": None}, "busy": {"replicas": 2, "update": "updating"}})
+        box = self.box(world)
+        self.refused(lambda: box.swarm_scale("web", 3), "already wants 3")
+        self.refused(lambda: box.swarm_scale("agent", 2), "global")
+        self.refused(lambda: box.swarm_scale("busy", 4), "being updated")
+        self.refused(lambda: box.swarm_scale("nosuch", 1), "could not be looked at")
+        change = box.swarm_scale("web", 5)
+        self.assertEqual(change.argv, ["docker", "service", "scale", "--detach", "web=5"])
+        self.assertEqual(change.undo, "docker service scale web=3")
+        self.assertIn("adds 2", change.effect)
+        self.assertIn("stops the service", box.swarm_scale("web", 0).effect)
+
+    def test_swarm_restart_says_the_cost_and_refuses_a_second_update(self):
+        world = World(services={"one": {"replicas": 1}, "safe": {"replicas": 1, "config": {"Order": "start-first"}},
+                                "busy": {"replicas": 2, "update": "updating"}})
+        box = self.box(world)
+        self.assertIn("the service is down meanwhile", box.swarm_restart("one").effect)
+        self.assertIn("a new task starts before the old one stops", box.swarm_restart("safe").effect)
+        self.assertNotIn("down meanwhile", box.swarm_restart("safe").effect)
+        self.refused(lambda: box.swarm_restart("busy"), "already being updated")
+
+    def test_swarm_watch_waits_for_every_task(self):
+        world = World(services={"web": {"replicas": 3}})
+        probe = self.box(world).swarm_scale("web", 5).probe
+        world.services["web"].update(replicas=5, running=3)
+        self.assertEqual(probe()[0], "wait")
+        world.services["web"]["running"] = 5
+        self.assertEqual(probe()[0], "ok")
+        world.services["web"]["update"] = "rollback_started"
+        self.assertEqual(probe()[0], "bad")
+
+    # --- Kubernetes: delete a pod ---
+    def test_a_pod_with_no_controller_is_never_deleted(self):
+        box = self.box(World(objects=[owned("lonely", owner=None)]))
+        self.refused(lambda: box.k8s_delete_pod(None, "lonely", "shop"), "no controller", "for good")
+
+    def test_the_only_ready_pod_is_not_deleted_and_a_safer_way_is_named(self):
+        box = self.box(World(objects=shop(ready=1)))
+        e = self.refused(lambda: box.k8s_delete_pod(None, "web-1", "shop"), "only ready pod of deployment shop/web")
+        self.assertIn("rolling restart of deployment web", e.instead)
+
+    def test_a_broken_pod_may_go_even_when_nothing_else_is_ready(self):
+        world = World(objects=[load("deployments", "web", want=1, ready=0), rs(), owned("web-1", ready=False, waiting="CrashLoopBackOff")])
+        change = self.box(world).k8s_delete_pod(None, "web-1", "shop")
+        self.assertIn("not ready (CrashLoopBackOff)", change.checked[0])
+        self.assertIn("deleting it loses nothing", change.checked[1])
+        self.assertIn("dry run", change.checked[2])
+        self.assertEqual(change.argv[-6:], ["delete", "pod", "web-1", "-n", "shop", "--wait=false"])
+        self.assertEqual(world.ran, [])   # looking and the dry run changed nothing
+
+    def test_a_ready_pod_with_others_ready_says_who_keeps_serving(self):
+        change = self.box(World(objects=shop(ready=3))).k8s_delete_pod(None, "web-1", "shop")
+        self.assertIn("2 other ready pod(s) keep serving", change.effect)
+        self.assertIn("not brought back", change.no_undo)
+
+    def test_what_the_cluster_would_refuse_is_not_offered(self):
+        box = self.box(World(objects=shop(), deny=["delete"]))
+        self.refused(lambda: box.k8s_delete_pod(None, "web-1", "shop"), "the cluster would refuse it", "Forbidden")
+
+    def test_a_pod_that_is_not_there_is_refused(self):
+        self.refused(lambda: self.box(World()).k8s_delete_pod(None, "gone", "shop"), "could not be read", "not found")
+
+    def test_a_pod_of_an_unknown_controller_is_left_alone(self):
+        box = self.box(World(objects=[owned("etcd-n1", owner=("Node", "n1"))]))
+        self.refused(lambda: box.k8s_delete_pod(None, "etcd-n1", "shop"), "belongs to a Node")
+
+    # --- Kubernetes: restart ---
+    def test_restart_says_whether_there_is_downtime(self):
+        cases_ = (({}, "no downtime is expected"),
+                  ({"strategy": {"type": "Recreate"}}, "the app is down in between"),
+                  ({"strategy": {"rollingUpdate": {"maxUnavailable": 2}}}, "up to 2 of them down at a time"),
+                  ({"strategy": {"rollingUpdate": {"maxUnavailable": "50%"}}}, "up to 1 of them down at a time"))
+        for spec, words in cases_:
+            box = self.box(World(objects=[load("deployments", "web", want=3, spec=spec)]))
+            self.assertIn(words, box.k8s_restart(None, "deployments", "web", "shop").effect)
+        box = self.box(World(objects=[load("statefulsets", "db", want=1), load("daemonsets", "agent", want=4)]))
+        self.assertIn("with 1 pod, the app is down meanwhile", box.k8s_restart(None, "statefulsets", "db", "shop").effect)
+        self.assertIn("each of its 4 node(s)", box.k8s_restart(None, "daemonsets", "agent", "shop").effect)
+
+    def test_restart_is_refused_on_top_of_a_rollout_or_a_pause_or_without_the_right(self):
+        rolling = World(objects=[load("deployments", "web", want=3, new=1)])
+        self.refused(lambda: self.box(rolling).k8s_restart(None, "deployments", "web", "shop"), "a rollout is under way", "1 of 3")
+        unseen = World(objects=[load("deployments", "web", generation=5, seen=4)])
+        self.refused(lambda: self.box(unseen).k8s_restart(None, "deployments", "web", "shop"), "not been picked up yet")
+        paused = World(objects=[load("deployments", "web", spec={"paused": True})])
+        self.refused(lambda: self.box(paused).k8s_restart(None, "deployments", "web", "shop"), "rollouts paused")
+        denied = World(objects=[load("deployments", "web")], deny=["patch"])
+        self.refused(lambda: self.box(denied).k8s_restart(None, "deployments", "web", "shop"), "may not restart", "no right to patch")
+
+    def test_a_broken_workload_that_is_not_rolling_may_be_restarted(self):
+        change = self.box(World(objects=[load("deployments", "web", want=3, ready=0)])).k8s_restart(None, "deployments", "web", "shop")
+        self.assertIn("0 of its 3 pods are ready", change.checked[0])
+        self.assertEqual(change.argv[-4:], ["restart", "deployments/web", "-n", "shop"])
+
+    # --- Kubernetes: scale ---
+    def test_scale_looks_first_and_can_be_put_back(self):
+        world = World(objects=[load("deployments", "web", want=3)])
+        box = self.box(world)
+        self.refused(lambda: box.k8s_scale(None, "deployments", "web", "shop", 3), "already wants 3")
+        change = box.k8s_scale(None, "deployments", "web", "shop", 5)
+        self.assertEqual(change.undo, "kubectl scale deployments/web --replicas=3 -n shop")
+        self.assertIn("adds 2 pod(s)", change.effect)
+        self.assertIn("no autoscaler sets its size", change.checked[0])
+        self.assertIn("stops the app", box.k8s_scale(None, "deployments", "web", "shop", 0).effect)
+        self.assertEqual(world.ran, [])
+        with self.assertRaises(tools.BadInput):
+            box.k8s_scale(None, "deployments", "web", "shop", -1)
+
+    def test_scale_is_refused_when_an_autoscaler_would_undo_it(self):
+        hpa = ("horizontalpodautoscalers", {"metadata": {"name": "web-hpa", "namespace": "shop"},
+                                            "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "web"}, "minReplicas": 2, "maxReplicas": 9}})
+        box = self.box(World(objects=[load("deployments", "web"), hpa]))
+        self.refused(lambda: box.k8s_scale(None, "deployments", "web", "shop", 5), "autoscaler (web-hpa)", "between 2 and 9")
+
+    # --- Kubernetes: back to the version before ---
+    V1 = template("shop/web:1", {"LOG_LEVEL": "info"})
+    V2 = template("shop/web:2", {"LOG_LEVEL": "debug", "MODE": "fast"})
+
+    def test_rollback_goes_to_the_version_before_and_says_what_goes_back(self):
+        world = World(objects=versions(self.V1, self.V2, ready=1, new=1, made=[12 * 86400, 900])
+                      + [owned("web-9", owner=("ReplicaSet", "web-h2"), ready=False, waiting="CrashLoopBackOff")])
+        change = self.box(world).k8s_rollback(None, "deployments", "web", "shop")
+        self.assertEqual(change.argv[-5:], ["undo", "deployments/web", "--to-revision=1", "-n", "shop"])
+        self.assertEqual(change.title, "On cluster a: roll back deployment shop/web to revision 1")
+        self.assertIn("runs revision 2, first rolled out 15 min ago", change.checked[0])
+        self.assertIn("1 of 3 pods ready; pod web-9 is CrashLoopBackOff", change.checked[0])
+        self.assertEqual(change.checked[1], "revision 1 is the version before it and ran for 11 days")
+        self.assertEqual(change.checked[2], "going back changes: container app image: shop/web:2 -> shop/web:1; "
+                                            "container app env LOG_LEVEL: debug -> info; container app env MODE: fast -> (not set)")
+        self.assertIn("asked with a dry run", change.checked[-1])
+        self.assertIn("puts its pods back on revision 1", change.effect)
+        self.assertIn("no downtime is expected", change.effect)
+        self.assertIn("ConfigMaps, secrets and stored data stay as they are now", change.effect)
+        self.assertEqual(change.undo, "kubectl rollout undo deployments/web --to-revision=2 -n shop")
+        self.assertEqual(change.before, {"uid": "uid-web", "revision": 2})
+        self.assertEqual(change.args, {"cluster": "a", "kind": "deployments", "resource": "web", "namespace": "shop", "revision": 1})
+        self.assertEqual((change.kind, change.name, change.lane, change.own), ("k8s_rollback", "web", "a", ("pod shop/web-",)))
+        self.assertEqual(world.ran, [])
+
+    def test_rollback_goes_past_a_version_that_was_only_restarted(self):
+        again = template("shop/web:2", {"LOG_LEVEL": "debug", "MODE": "fast"}, restarted="2026-11-27T10:00:00Z")
+        change = self.box(World(objects=versions(self.V1, self.V2, again))).k8s_rollback(None, "deployments", "web", "shop")
+        self.assertEqual(change.args["revision"], 1)
+        self.assertIn("(revision 2 is the same as now, only restarted)", change.checked[1])
+        self.assertNotIn("restartedAt", " ".join(change.checked))        # a restart time is not a change worth reading
+        only = self.box(World(objects=versions(self.V2, again)))
+        self.refused(lambda: only.k8s_rollback(None, "deployments", "web", "shop"), "no earlier version", "differs from what runs now")
+
+    def test_rollback_says_when_the_cluster_sees_nothing_wrong_and_when_the_age_is_not_known(self):
+        sets = versions(self.V1, self.V2)
+        sets[2][1]["metadata"]["annotations"][tools.REUSED] = "1"        # this replicaset was current before: its age says nothing
+        change = self.box(World(objects=sets)).k8s_rollback(None, "deployments", "web", "shop")
+        self.assertEqual(change.checked[0], "it exists and runs revision 2. Now: 3 of 3 pods ready. The cluster sees nothing wrong with this version")
+        self.assertEqual(change.checked[1], "revision 1 is the version before it")
+
+    def test_rollback_never_shows_a_secret_that_is_in_the_template(self):
+        old = template("shop/web:1", {"API_TOKEN": "tok-one", "DB_URL": "postgres://app:pw-one@db/x"}, args=["--password=alpha9"])
+        new = template("shop/web:2", {"API_TOKEN": "tok-two", "DB_URL": "postgres://app:pw-two@db/x"}, args=["--password=bravo9"])
+        change = self.box(World(objects=versions(old, new))).k8s_rollback(None, "deployments", "web", "shop")
+        text = " ".join(change.checked)
+        for secret in ("tok-one", "tok-two", "pw-one", "pw-two", "alpha9", "bravo9"):
+            self.assertNotIn(secret, text)
+        self.assertIn("container app env API_TOKEN: *** -> ***", text)
+        self.assertIn("container app image: shop/web:2 -> shop/web:1", text)
+
+    def test_rollback_spells_out_a_few_differences_and_counts_the_rest(self):
+        new = template("shop/web:2", {f"SETTING_{n}": "on" for n in range(9)})
+        change = self.box(World(objects=versions(template("shop/web:1"), new))).k8s_rollback(None, "deployments", "web", "shop")
+        self.assertEqual(change.checked[2].count(";"), tools.CHANGES_SHOWN)
+        self.assertTrue(change.checked[2].endswith("; and 4 more"))
+
+    def test_rollback_is_refused_when_it_can_not_work_or_would_not_last(self):
+        go = lambda objects, **kw: (lambda: self.box(World(objects=objects, **kw)).k8s_rollback(None, "deployments", "web", "shop"))
+        self.refused(go(versions(self.V1)), "no earlier version", "revision 1", "what_changed")
+        self.refused(go(versions(self.V1, self.V2, spec={"paused": True})), "rollouts paused")
+        self.refused(go(versions(self.V1, self.V2, owner=("Rollout", "web"))), "made and kept by Rollout web", "at once")
+        self.refused(go(versions(self.V1, self.V2), deny=["patch"]), "may not roll back", "no right to patch deployments in shop")
+        self.refused(go(versions(self.V1, self.V2), deny=["rollout"]), "the cluster would refuse it", "change freeze")
+        fresh = versions(self.V1, self.V2)
+        del fresh[0][1]["metadata"]["annotations"]
+        self.refused(go(fresh), "has not rolled out once yet")
+        self.refused(lambda: self.box(World()).k8s_rollback(None, "deployments", "web", "shop"), "could not be read")
+
+    def test_rollback_only_counts_the_versions_of_this_deployment(self):
+        other = versions(self.V1, self.V2, name="web")                   # same labels, another deployment's replicasets
+        for _, s in other[1:]:
+            s["metadata"]["ownerReferences"][0]["uid"] = "uid-someone-else"
+        mine = versions(self.V1, self.V2)[:1]                            # its own are gone: the others' are not its history
+        self.refused(lambda: self.box(World(objects=other[1:] + mine)).k8s_rollback(None, "deployments", "web", "shop"), "no earlier version")
+
+    def test_rollback_goes_back_never_forward(self):
+        sets = versions(self.V1, self.V2, template("shop/web:3"))
+        sets[0][1]["metadata"]["annotations"][tools.REVISION] = "2"      # a newer version is kept, and 2 is what runs
+        sets[0][1]["spec"]["template"] = json.loads(json.dumps(self.V2))
+        self.assertEqual(self.box(World(objects=sets)).k8s_rollback(None, "deployments", "web", "shop").args["revision"], 1)
+
+    def test_only_a_deployment_is_rolled_back(self):
+        sets = versions(self.V1, self.V2)
+        world = World(objects=sets + [("statefulsets", sets[0][1])])    # a statefulset that has all a deployment has
+        for build in (lambda: self.box(world).k8s_rollback(None, "statefulsets", "web", "shop"),
+                      lambda: self.box(world).rebuild("k8s_rollback", {"cluster": "a", "kind": "statefulsets", "resource": "web", "namespace": "shop"})):
+            with self.assertRaises(tools.BadInput) as e:
+                build()
+            self.assertIn("kind must be one of: deployments", str(e.exception))
+
+    def test_rollback_notes_what_else_decides_the_version(self):
+        notes = (({"meta.helm.sh/release-name": "shop-web"}, "NOTE: Helm installed it (release shop-web)", "helm rollback shop-web"),
+                 ({"argocd.argoproj.io/instance": "shop"}, "NOTE: Argo CD keeps it in step with git (app shop)", "revert the change in git"),
+                 ({"kustomize.toolkit.fluxcd.io/name": "apps"}, "NOTE: Flux keeps it in step with git (apps)", "revert the change in git"),
+                 ({"kapp.k14s.io/app": "1700000000"}, "NOTE: a package install keeps it (kapp)", "change the package"))
+        for marks, *words in notes:
+            change = self.box(World(objects=versions(self.V1, self.V2, marks=marks))).k8s_rollback(None, "deployments", "web", "shop")
+            for word in words:
+                self.assertIn(word, change.checked[3])
+        plain = self.box(World(objects=versions(self.V1, self.V2))).k8s_rollback(None, "deployments", "web", "shop")
+        self.assertFalse([c for c in plain.checked if c.startswith("NOTE")])
+
+    def test_rollback_to_a_named_revision_is_checked_like_any_other(self):
+        again = template("shop/web:2", {"LOG_LEVEL": "debug", "MODE": "fast"}, restarted="2026-11-27T10:00:00Z")
+        box = self.box(World(objects=versions(self.V1, self.V2, again)))
+        self.assertEqual(box.k8s_rollback(None, "deployments", "web", "shop", 1).argv[-3], "--to-revision=1")
+        self.refused(lambda: box.k8s_rollback(None, "deployments", "web", "shop", 3), "is on revision 3 already")
+        self.refused(lambda: box.k8s_rollback(None, "deployments", "web", "shop", 7), "revision 7", "not kept any more")
+        self.refused(lambda: box.k8s_rollback(None, "deployments", "web", "shop", 2), "same version as what runs now")
+
+    def test_rollback_watch_does_not_blame_the_pods_of_the_version_it_left(self):
+        world = World(objects=versions(self.V1, self.V2, ready=2, new=1))
+        probe = self.box(world).k8s_rollback(None, "deployments", "web", "shop").probe
+        kind, leaving = owned("web-old", ready=False, waiting="CrashLoopBackOff")
+        leaving["metadata"]["labels"]["pod-template-hash"] = "h2"         # of the version being left: still failing as it goes
+        world.objects[(kind, "shop", "web-old")] = leaving
+        self.assertEqual(probe()[0], "wait")
+        kind, back = owned("web-new", ready=False, waiting="ImagePullBackOff")
+        back["metadata"]["labels"]["pod-template-hash"] = "h1"            # of the version gone back to: that is a verdict
+        world.objects[(kind, "shop", "web-new")] = back
+        state, text = probe()
+        self.assertEqual(state, "bad")
+        self.assertIn("pod web-new is ImagePullBackOff", text)
+
+    # --- Kubernetes: a node that takes pods again ---
+    def test_uncordon_says_how_long_it_was_cordoned_and_what_waits_for_it(self):
+        world = World(objects=[node("n1"), waiting_pod("a"), waiting_pod("b"), owned("web-1")])
+        change = self.box(world).k8s_uncordon(None, "n1")
+        self.assertEqual(change.argv[-2:], ["uncordon", "n1"])
+        self.assertEqual(change.checked[0], "it exists, is ready, and has been cordoned for 3 days, by hand with kubectl")
+        self.assertEqual(change.checked[1], "2 pod(s) wait for a node now")
+        self.assertIn("asked with a dry run", change.checked[-1])
+        self.assertEqual(change.effect, "new pods may be placed on it again; the 2 waiting now may go there. Pods that run on other nodes are not moved")
+        self.assertEqual(change.undo, "kubectl cordon n1")
+        self.assertEqual((change.kind, change.name, change.lane, change.own), ("k8s_uncordon", "n1", "a", ("node n1:",)))
+        self.assertEqual(change.args, {"cluster": "a", "node": "n1"})
+        self.assertEqual(world.ran, [])
+
+    def test_uncordon_says_when_nothing_waits_and_what_else_keeps_pods_off(self):
+        change = self.box(World(objects=[node("n1", taints=("node-role.kubernetes.io/control-plane",))])).k8s_uncordon(None, "n1")
+        self.assertIn("it keeps its other taint(s), node-role.kubernetes.io/control-plane", change.checked[1])
+        self.assertEqual(change.checked[2], "no pod waits for a node now: nothing is held up by this node being cordoned")
+        self.assertEqual(change.effect, "new pods may be placed on it again. Pods that run on other nodes are not moved")
+
+    def test_uncordon_is_refused_when_the_node_was_cordoned_on_purpose_or_is_not_well(self):
+        go = lambda *objects, **kw: (lambda: self.box(World(objects=list(objects), **kw)).k8s_uncordon(None, "n1"))
+        self.refused(go(node("n1", cordoned=None)), "is not cordoned", "takes pods already")
+        self.refused(go(node("n1", cordoned=tools.JUST_CORDONED - 30)), "cordoned only 9 min ago", "working on it now")
+        self.refused(go(node("n1", ready="False")), "not ready (Ready=False)", "cordoned or not")
+        self.refused(go(node("n1", ready="Unknown")), "not ready (Ready=Unknown)")
+        self.refused(go(node("n1", pressure=("DiskPressure",))), "reports DiskPressure", "pushed off again")
+        self.refused(go(node("n1", taints=("ToBeDeletedByClusterAutoscaler",))), "on purpose", "the cluster autoscaler is removing it")
+        self.refused(go(node("n1", taints=("karpenter.sh/disrupted",))), "on purpose", "Karpenter is replacing it")
+        self.refused(go(node("n1", marks={"weave.works/kured-reboot-in-progress": "2026-11-27"})), "on purpose", "kured is rebooting it")
+        self.refused(go(node("n1"), deny=["patch"]), "may not uncordon node n1", "no right to patch nodes", "k8s/fix.yaml")
+        self.refused(go(node("n1"), deny=["uncordon"]), "the cluster would refuse it", "Forbidden")
+        self.refused(go(), "node n1 could not be read", "not found")
+        self.assertIsNotNone(go(node("n1", cordoned=tools.JUST_CORDONED + 30))())
+
+    def test_uncordon_notes_a_program_that_cordoned_it_and_an_age_it_can_not_tell(self):
+        change = self.box(World(objects=[node("n1", by="manager")])).k8s_uncordon(None, "n1")
+        self.assertEqual(change.checked[0], "it exists, is ready, and has been cordoned for 3 days")
+        self.assertEqual(change.checked[1], "NOTE: it was cordoned by a program (manager), not by hand with kubectl: that program may cordon it again")
+        change = self.box(World(objects=[node("n1", by="", timed=False)])).k8s_uncordon(None, "n1")
+        self.assertEqual(change.checked[0], "it exists, is ready, and has been cordoned since a time it does not say")
+        late = self.box(World(objects=[node("n1", cordoned=60, timed=False)]))     # no time on the taint: who set it says when
+        self.refused(lambda: late.k8s_uncordon(None, "n1"), "cordoned only 1 min ago")
+
+    def test_uncordon_asks_the_supervisor_whether_vks_is_taking_the_node_away(self):
+        both = {**ONE, "sup": tools.Cluster("sup", "/k/sup", "ctx-sup")}
+        def box(*objects):
+            made = self.box(World(objects=[node("n1"), *objects]), clusters=both)
+            made.roles = {"a": "workload", "sup": "supervisor"}
+            return made
+        self.refused(lambda: box(machine("n1", "Deleting", going=True)).k8s_uncordon(None, "n1"),
+                     "on purpose", "VKS is removing its machine n1 (phase Deleting)", "vks_cluster_health")
+        self.refused(lambda: box(machine("n1", "Failed")).k8s_uncordon(None, "n1"), "VKS is removing its machine n1 (phase Failed)")
+        self.assertIn("VKS is not replacing its machine (n1 is Running)", box(machine("n1")).k8s_uncordon(None, "n1").checked)
+        self.assertFalse([c for c in box(machine("other")).k8s_uncordon(None, "n1").checked if "VKS" in c])   # not a machine of this node
+
+    def test_node_watch_tells_a_node_that_takes_pods_from_one_cordoned_again(self):
+        world = World(objects=[node("n1"), waiting_pod("a")])
+        probe = self.box(world).k8s_uncordon(None, "n1").probe
+        self.assertEqual(probe(), ("bad", "node n1 is cordoned again: something else keeps it cordoned"))
+        world.objects[("nodes", "", "n1")]["spec"] = {}
+        self.assertEqual(probe(), ("ok", "node n1 takes pods again; 1 pod(s) still wait for a node"))
+        del world.objects[("pods", "shop", "a")]
+        self.assertEqual(probe(), ("ok", "node n1 takes pods again; no pod waits for a node"))
+        world.objects[("nodes", "", "n1")]["status"]["conditions"] = [{"type": "Ready", "status": "Unknown"}]
+        self.assertEqual(probe(), ("bad", "node n1 takes pods but is not well: Ready=Unknown"))
+
+    def test_cordon_is_only_ever_the_way_back_and_never_a_tool(self):
+        world = World(objects=[node("n1", cordoned=None), node("n2")])
+        box = self.box(world)
+        back = box.k8s_cordon(None, "n1")
+        self.assertEqual((back.kind, back.argv[-2:], back.undo), ("k8s_cordon", ["cordon", "n1"], ""))
+        self.assertIn("pods on it now stay", back.effect)
+        self.assertIsNone(back.probe)
+        self.refused(lambda: box.k8s_cordon(None, "n2"), "cordoned already")
+        self.assertNotIn("k8s_cordon", box.tools)
+        self.assertNotIn("k8s_cordon", tools.FIXES)
+        with self.assertRaises(tools.BadInput):
+            box.rebuild("k8s_cordon", {"cluster": "a", "node": "n1"})   # a proposal can't name it either
+
+    def test_workload_watch_tells_settling_from_failing(self):
+        world = World(objects=[load("deployments", "web", want=3, ready=3)])
+        probe = self.box(world).k8s_restart(None, "deployments", "web", "shop").probe
+        self.assertEqual(probe(), ("ok", "deployment shop/web: 3 of 3 pods ready"))
+        world.objects[("deployments", "shop", "web")]["status"].update(readyReplicas=2, updatedReplicas=2)
+        self.assertEqual(probe()[0], "wait")
+        kind, bad = owned("web-9", ready=False, waiting="CrashLoopBackOff")
+        world.objects[(kind, "shop", "web-9")] = bad
+        state, text = probe()
+        self.assertEqual(state, "bad")
+        self.assertIn("pod web-9 is CrashLoopBackOff", text)
+
+    def test_protected_and_supervisor_are_refused_before_anything_is_read(self):
+        world = World(objects=shop())
+        box = self.box(world, clusters={"super": tools.Cluster("super", "", "super")}, protected_names=("kube-system",))
+        box.roles = {"super": "supervisor"}
+        with self.assertRaises(tools.BadInput):
+            box.k8s_delete_pod(None, "web-1", "shop")
+        with self.assertRaises(tools.BadInput):
+            box.k8s_scale(None, "deployments", "web", "kube-system", 1)
+        for fix in (lambda: box.k8s_rollback(None, "deployments", "web", "shop"), lambda: box.k8s_uncordon(None, "n1"),
+                    lambda: box.k8s_cordon(None, "n1")):
+            with self.assertRaises(tools.BadInput):
+                fix()
+        guarded = self.box(World(objects=[node("n1")]), protected_names=("n1", "kube-system"))
+        for fix in (lambda: guarded.k8s_uncordon(None, "n1"), lambda: guarded.k8s_rollback(None, "deployments", "web", "kube-system")):
+            with self.assertRaises(tools.BadInput) as e:
+                fix()
+            self.assertIn("protected", str(e.exception))
+        self.assertEqual(world.asked, [])
+
+    def test_undo_is_built_from_what_was_changed_never_from_a_stored_command(self):
+        world = World([box_of("web", "running"), box_of("old", "exited", 1)], objects=[load("deployments", "web", want=5)],
+                      services={"api": {"replicas": 4}})
+        box = self.box(world)
+        self.assertEqual(box.undo_of("docker_start", {"container": "web"}, {"state": "exited"}).argv, ["docker", "stop", "web"])
+        self.assertEqual(box.undo_of("docker_stop", {"container": "old"}, {"state": "running"}).argv, ["docker", "start", "old"])
+        self.assertEqual(box.undo_of("docker_restart", {"container": "web"}, {"state": "exited"}).argv, ["docker", "stop", "web"])
+        self.assertIsNone(box.undo_of("docker_restart", {"container": "web"}, {"state": "running"}))
+        self.assertEqual(box.undo_of("swarm_scale", {"service": "api"}, {"replicas": 2}).argv[-1], "api=2")
+        back = box.undo_of("k8s_scale", {"cluster": "a", "kind": "deployments", "resource": "web", "namespace": "shop"}, {"replicas": 3})
+        self.assertIn("--replicas=3", back.argv)
+        for kind in ("k8s_delete_pod", "k8s_restart", "swarm_restart"):
+            self.assertIsNone(box.undo_of(kind, {}, {}))
+        kube = self.box(World(objects=versions(template("shop/web:1"), template("shop/web:2"), template("shop/web:3")) + [node("n1", cordoned=None)]))
+        back = kube.undo_of("k8s_rollback", {"cluster": "a", "kind": "deployments", "resource": "web", "namespace": "shop", "revision": 2},
+                            {"uid": "uid-web", "revision": 1})
+        self.assertIn("--to-revision=1", back.argv)                      # the version it was on, whatever "the one before" is now
+        self.assertEqual(kube.undo_of("k8s_uncordon", {"cluster": "a", "node": "n1"}, {}).argv[-2:], ["cordon", "n1"])
+        again = kube.rebuild("k8s_rollback", {"cluster": "a", "kind": "deployments", "resource": "web", "namespace": "shop", "revision": 1})
+        self.assertIn("--to-revision=1", again.argv)
+        self.assertIn("--to-revision=2", kube.rebuild("k8s_rollback", {"cluster": "a", "kind": "deployments", "resource": "web",
+                                                                       "namespace": "shop"}).argv)
+        for wrong in ({"cluster": "a", "kind": "statefulsets", "resource": "web", "namespace": "shop"}, {"cluster": "a"}):
+            with self.assertRaises(tools.BadInput):
+                kube.rebuild("k8s_rollback", wrong)
+        with self.assertRaises(tools.BadInput):   # the record names a protected thing: the undo is checked like any fix
+            tools.Toolbox(Settings(protected_names=("web",))).undo_of("docker_start", {"container": "web"}, {})
+
+
+class FixRuns(unittest.TestCase):
+    """What happens once a fix is approved: looked at again, one at a time, recorded, run, watched."""
+
+    def setUp(self):
+        self.s = Settings(log_dir=tempfile.mkdtemp(), fix_watch_minutes=5)
+        self.said, self.logged, self.time = [], [], Ticks()
+
+    def box(self, world, **more):
+        self.addCleanup(world.on().close)
+        return tools.Toolbox(replace(self.s, **more), clusters=ONE)
+
+    def run_it(self, change, who="pat", s=None, **more):
+        return remedy.carry_out(s or self.s, change, who, "because", self.said.append, self.logged.append,
+                                sleep=self.time.sleep, clock=self.time.clock, **more)
+
+    def test_a_fix_that_holds_is_recorded_as_fixed(self):
+        world = World([box_of("web", "exited", 137)])
+        change = self.box(world).docker_restart("web")
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual(world.ran, [["docker", "restart", "web"]])
+        self.assertEqual(outcome, "fixed")
+        self.assertIn("web is running", detail)
+        self.assertIn("held for 5 min", told)
+        self.assertGreaterEqual(self.time.now, 300)                      # the whole watch, not the first good look
+        record = remedy.records(self.s)[0]
+        self.assertEqual((record["by"], record["outcome"], record["command"], record["kind"]),
+                         ("pat", "fixed", "docker restart web", "docker_restart"))
+        self.assertEqual(record["before"]["state"], "exited")
+        self.assertIn("pat approved: Restart container web. Ran: docker restart web", self.logged)
+        self.assertFalse(os.listdir(os.path.join(remedy.folder(self.s), "locks")))   # the turn is given back
+
+    def test_the_watch_says_a_line_only_when_something_changes(self):
+        world = World([box_of("web", "exited", 1)])
+        self.run_it(self.box(world).docker_restart("web"))
+        self.assertEqual(len([x for x in self.said if "web is running" in x]), 1)
+
+    def test_a_fix_that_does_not_hold_ends_early_and_says_not_to_repeat_it(self):
+        world = World([box_of("web", "exited", 137)])
+        world.after["web"] = "exited"                                    # it dies again at once
+        outcome, detail, told = self.run_it(self.box(world).docker_restart("web"))
+        self.assertEqual(outcome, "did not help")
+        self.assertIn("exited", detail)
+        self.assertIn("Do not run this fix again", told)
+        self.assertIn("/undo", told)                                     # it was stopped before: that can be put back
+        self.assertLess(self.time.now, 60)                               # two looks, not five minutes
+        self.assertEqual(remedy.records(self.s)[0]["outcome"], "did not help")
+
+    def test_one_bad_look_is_not_a_verdict(self):
+        world = World([box_of("web", "exited", 1)])
+        change = self.box(world).docker_restart("web")
+        looks = iter([("bad", "web is restarting"), ("ok", "web is running")])
+        change.probe = lambda: next(looks, ("ok", "web is running"))
+        self.assertEqual(self.run_it(change)[0], "fixed")
+
+    def test_it_is_looked_at_again_and_not_run_if_it_changed(self):
+        world = World([box_of("web", "exited", 137)])
+        change = self.box(world).docker_restart("web")
+        world.containers["web"]["State"]["Status"] = "running"           # someone started it while the prompt was open
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual((outcome, world.ran), ("not run", []))
+        self.assertIn("state was exited, now running", told)
+        self.assertEqual(remedy.records(self.s), [])
+
+    def test_a_thing_that_went_away_is_not_changed(self):
+        world = World(objects=[load("deployments", "web", want=1, ready=0), rs(), owned("web-1", ready=False, waiting="CrashLoopBackOff")])
+        change = self.box(world).k8s_delete_pod(None, "web-1", "shop")
+        del world.objects[("pods", "shop", "web-1")]                     # its controller already replaced it
+        outcome, _, told = self.run_it(change)
+        self.assertEqual((outcome, world.ran), ("not run", []))
+        self.assertIn("looked at again", told)
+
+    def test_a_new_pod_with_the_same_name_is_another_pod(self):
+        world = World(objects=[load("statefulsets", "db", want=3), owned("db-0", owner=("StatefulSet", "db"), app="db")])
+        change = self.box(world).k8s_delete_pod(None, "db-0", "shop")
+        world.objects[("pods", "shop", "db-0")]["metadata"]["uid"] = "uid-new"
+        self.assertEqual(self.run_it(change)[0], "not run")
+        self.assertEqual(world.ran, [])
+
+    def test_a_rollback_runs_is_watched_and_is_put_back_on_the_version_it_was_on(self):
+        v1, v2 = template("shop/web:1"), template("shop/web:2")
+        kind, bad = owned("web-9", owner=("ReplicaSet", "web-h2"), ready=False, waiting="CrashLoopBackOff")
+        bad["metadata"]["labels"]["pod-template-hash"] = "h2"
+        world = World(objects=versions(v1, v2, ready=1, new=1) + [(kind, bad)])
+        box = self.box(world)
+        outcome, detail, told = self.run_it(box.k8s_rollback(None, "deployments", "web", "shop"))
+        self.assertEqual(world.ran, [["kubectl", "rollout", "undo", "deployments/web", "--to-revision=1", "-n", "shop"]])
+        self.assertEqual((outcome, detail), ("fixed", "deployment shop/web: 3 of 3 pods ready"))
+        self.assertEqual(world.objects[("deployments", "shop", "web")]["spec"]["template"]["spec"]["containers"][0]["image"], "shop/web:1")
+        record = remedy.records(self.s)[0]
+        self.assertEqual((record["kind"], record["before"], record["args"]["revision"], record["undo"]),
+                         ("k8s_rollback", {"uid": "uid-web", "revision": 2}, 1, "kubectl rollout undo deployments/web --to-revision=2 -n shop"))
+        self.assertEqual(record["command"], "kubectl --context ctx-a rollout undo deployments/web --to-revision=1 -n shop")
+        self.assertEqual(remedy.can_undo([record]), {record["id"]})
+        back = box.undo_for(record)
+        self.assertIn("--to-revision=2", back.argv)
+        self.run_it(back, puts_back=record["id"])
+        self.assertEqual(world.objects[("deployments", "shop", "web")]["spec"]["template"]["spec"]["containers"][0]["image"], "shop/web:2")
+        self.assertTrue(remedy.records(self.s)[1]["undone"])
+
+    def test_a_rollout_made_while_the_prompt_was_open_stops_the_rollback(self):
+        world = World(objects=versions(template("shop/web:1"), template("shop/web:2")))
+        change = self.box(world).k8s_rollback(None, "deployments", "web", "shop")
+        newer = versions(template("shop/web:1"), template("shop/web:2"), template("shop/web:3"))
+        world.objects.update({(k, "shop", o["metadata"]["name"]): o for k, o in newer})   # someone rolled out a third version
+        outcome, _, told = self.run_it(change)
+        self.assertEqual((outcome, world.ran), ("not run", []))
+        self.assertIn("revision was 2, now 3", told)
+
+    def test_an_uncordon_runs_is_watched_and_is_put_back_by_a_cordon(self):
+        world = World(objects=[node("n1"), waiting_pod("a")])
+        box = self.box(world)
+        change = box.k8s_uncordon(None, "n1")
+        del world.objects[("pods", "shop", "a")]                          # it is placed as soon as the node takes pods
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual(world.ran, [["kubectl", "uncordon", "n1"]])
+        self.assertEqual((outcome, detail), ("fixed", "node n1 takes pods again; no pod waits for a node"))
+        record = remedy.records(self.s)[0]
+        self.assertEqual((record["kind"], record["undo"], record["name"]), ("k8s_uncordon", "kubectl cordon n1", "n1"))
+        back = box.undo_for(record)
+        outcome, detail, told = self.run_it(back, puts_back=record["id"])
+        self.assertEqual(world.ran[-1], ["kubectl", "cordon", "n1"])
+        self.assertEqual((outcome, detail), ("not watched", "the node takes no new pods; the pods on it stay"))
+        self.assertIn("The node takes no new pods", told)
+        self.assertNotIn("file", told)                                    # that advice is for an edit, not for a node
+        self.assertTrue(world.objects[("nodes", "", "n1")]["spec"]["unschedulable"])
+
+    def test_a_node_cordoned_again_during_the_watch_is_not_called_fixed(self):
+        world = World(objects=[node("n1")])
+        change = self.box(world).k8s_uncordon(None, "n1")
+        keeps = change.probe
+        def probe():
+            world.objects[("nodes", "", "n1")]["spec"]["unschedulable"] = True   # whatever cordoned it does so again
+            return keeps()
+        change.probe = probe
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual(outcome, "did not help")
+        self.assertIn("cordoned again", detail)
+        self.assertIn("Do not run this fix again", told)
+
+    def test_one_change_at_a_time_on_a_host(self):
+        world = World([box_of("web", "exited", 1), box_of("db", "exited", 1)])
+        box = self.box(world)
+        self.assertEqual(remedy.take(self.s, box.here, "Restart container db", "sam", 300), "")
+        outcome, detail, _ = self.run_it(box.docker_restart("web"))
+        self.assertEqual((outcome, world.ran), ("not run", []))
+        self.assertIn("Restart container db, approved by sam", detail)
+        remedy.release(self.s, box.here)
+        self.assertEqual(self.run_it(box.docker_restart("web"))[0], "fixed")
+
+    def test_a_turn_left_behind_by_a_killed_run_does_not_block_for_ever(self):
+        world = World([box_of("web", "exited", 1)])
+        box = self.box(world)
+        remedy.take(self.s, box.here, "old", "sam", 300)
+        later = time.time() + 300 + remedy.STALE + 1
+        with mock.patch.object(remedy.time, "time", lambda: later):
+            self.assertEqual(remedy.take(self.s, box.here, "new", "pat", 300), "")
+
+    def test_another_cluster_is_another_turn(self):
+        self.assertEqual(remedy.take(self.s, "cluster-a", "x", "sam", 300), "")
+        self.assertEqual(remedy.take(self.s, "cluster-b", "y", "pat", 300), "")
+        self.assertIn("One change at a time", remedy.take(self.s, "cluster-a", "z", "pat", 300))
+
+    def test_nothing_is_changed_that_cannot_be_recorded(self):
+        world = World([box_of("web", "exited", 1)])
+        change = self.box(world).docker_restart("web")
+        blocked = os.path.join(tempfile.mkdtemp(), "a-file")
+        open(blocked, "w").close()
+        outcome, detail, _ = self.run_it(change, s=replace(self.s, log_dir=blocked))
+        self.assertEqual((outcome, world.ran), ("not run", []))
+        self.assertIn("can't be written", detail)
+
+    def test_a_command_that_fails_is_recorded_and_not_watched(self):
+        world = World([box_of("web", "exited", 1)])
+        world.fail.add("restart")
+        outcome, detail, told = self.run_it(self.box(world).docker_restart("web"))
+        self.assertEqual(outcome, "failed to run")
+        self.assertIn("cannot restart", detail)
+        self.assertIn("Do not run it again", told)
+        self.assertEqual(self.time.now, 0)
+        self.assertEqual(remedy.records(self.s)[0]["outcome"], "failed to run")
+
+    def test_something_else_going_wrong_afterwards_is_said(self):
+        world = World([box_of("web", "exited", 1), box_of("db")])
+        change = self.box(world).docker_restart("web")
+        probe = change.probe
+
+        def breaks_db():
+            world.containers["db"]["State"].update(Status="exited", ExitCode=1)   # the restart took the database with it
+            return probe()
+        change.probe = breaks_db
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual(outcome, "new problem")
+        self.assertIn("db", detail)
+        self.assertIn("do not change anything else", told)
+
+    def test_what_was_wrong_before_and_the_thing_itself_are_not_new_problems(self):
+        world = World([box_of("web", "exited", 1), box_of("old", "exited", 3)])
+        change = self.box(world).docker_restart("web")
+        self.assertEqual(self.run_it(change)[0], "fixed")                # "old" was down before: not new
+        world.after["web"] = "exited"
+        world.containers["web"]["State"]["Status"] = "exited"
+        self.assertEqual(self.run_it(self.box(world).docker_restart("web"))[0], "did not help")   # its own trouble: not "new"
+
+    def test_a_like_named_neighbour_going_down_is_still_a_new_problem(self):
+        world = World([box_of("web", "exited", 1), box_of("web-api")])
+        change = self.box(world).docker_restart("web")
+        probe = change.probe
+
+        def breaks_the_neighbour():
+            world.containers["web-api"]["State"].update(Status="exited", ExitCode=1)
+            return probe()
+        change.probe = breaks_the_neighbour
+        outcome, detail, _ = self.run_it(change)
+        self.assertEqual(outcome, "new problem")
+        self.assertIn("web-api", detail)
+
+    def test_the_pod_made_in_place_of_a_deleted_one_is_not_a_new_problem(self):
+        world = World(objects=[load("deployments", "web", want=3, ready=2), rs(),
+                               owned("web-abc-1", ready=False, waiting="CrashLoopBackOff"), ("nodes", {"metadata": {"name": "n1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}})])
+        change = self.box(world).k8s_delete_pod(None, "web-abc-1", "shop")
+        probe = change.probe
+
+        def replaced():
+            kind, new = owned("web-abc-2", ready=False, waiting="ContainerCreating")   # slow to start: an image to pull
+            world.objects[(kind, "shop", "web-abc-2")] = new
+            return probe()
+        change.probe = replaced
+        outcome, detail, _ = self.run_it(change)
+        self.assertEqual(outcome, "not finished")                        # still starting: not "a new problem appeared"
+        kind, other = owned("cart-1", owner=("ReplicaSet", "cart-x"), ready=False, waiting="CrashLoopBackOff", app="cart")
+        change = self.box(world).k8s_delete_pod(None, "web-abc-2", "shop")
+        probe2 = change.probe
+
+        def neighbour_fails():
+            world.objects[(kind, "shop", "cart-1")] = other
+            return probe2()
+        change.probe = neighbour_fails
+        outcome, detail, _ = self.run_it(change)
+        self.assertEqual(outcome, "new problem")
+        self.assertIn("shop/cart-1", detail)
+
+    def test_stopping_the_watch_keeps_the_change_and_says_it_is_unconfirmed(self):
+        world = World([box_of("web", "exited", 1)])
+        change = self.box(world).docker_restart("web")
+
+        def interrupted(seconds):
+            raise KeyboardInterrupt
+        outcome, detail, told = remedy.carry_out(self.s, change, "pat", "r", self.said.append, self.logged.append, sleep=interrupted)
+        self.assertEqual((outcome, world.ran), ("watch stopped", [["docker", "restart", "web"]]))
+        self.assertIn("not confirmed", told)
+        self.assertFalse(os.listdir(os.path.join(remedy.folder(self.s), "locks")))
+
+    def test_a_stop_while_the_command_runs_is_recorded_as_unknown(self):
+        world = World([box_of("web", "exited", 1)])
+        change = self.box(world).docker_restart("web")
+
+        def stopped(argv, **kw):
+            if argv[:2] == ["docker", "restart"]:
+                raise KeyboardInterrupt
+            return world(argv, **kw)
+        with mock.patch.object(remedy, "run", stopped):
+            outcome, detail, told = self.run_it(change)
+        self.assertEqual(outcome, "watch stopped")
+        self.assertIn("whether it took effect is not known", detail)
+        self.assertEqual(remedy.records(self.s)[0]["outcome"], "watch stopped")   # never left open in the record
+        self.assertFalse(os.listdir(os.path.join(remedy.folder(self.s), "locks")))
+
+    def test_no_watch_when_it_is_switched_off(self):
+        world = World([box_of("web", "exited", 1)])
+        outcome, _, told = self.run_it(self.box(world).docker_restart("web"), s=replace(self.s, fix_watch_minutes=0))
+        self.assertEqual(outcome, "not watched")
+        self.assertIn("check that it worked", told)
+
+    def test_a_rollout_that_does_not_finish_in_time_is_said_as_such(self):
+        world = World(objects=[load("deployments", "web", want=3)])
+        change = self.box(world).k8s_restart(None, "deployments", "web", "shop")
+        world.objects[("deployments", "shop", "web")]["status"].update(readyReplicas=1, updatedReplicas=1)
+        change.again = None                                              # (the rollout began: not what this test is about)
+        outcome, detail, told = self.run_it(change)
+        self.assertEqual(outcome, "not finished")
+        self.assertIn("1 of 3 pods ready", detail)
+        self.assertIn("Do not repeat the fix", told)
+
+    def test_the_record_reads_every_host_and_survives_a_broken_line(self):
+        os.makedirs(remedy.folder(self.s))
+        with open(os.path.join(remedy.folder(self.s), "other-host.jsonl"), "w") as f:
+            f.write(json.dumps({"id": "1", "time": 100, "host": "other-host", "event": "approved", "title": "Stop container x",
+                                "by": "sam", "lane": "other-host", "kind": "docker_stop", "name": "x"}) + "\n")
+            f.write('{"id": "1", "time": 160, "event": "ended", "outcome": "fixed", "detail": "x is exited"}\n')
+            f.write('{"id": "2", "time": 2')                             # the host died mid-write
+        got = remedy.records(self.s)
+        self.assertEqual([(r["id"], r["outcome"]) for r in got], [("1", "fixed")])
+        text = remedy.line(got[0])
+        self.assertIn("Stop container x  (on other-host)", text)
+        self.assertIn("approved by sam. Fixed: x is exited.", text)
+
+    def test_the_same_fix_within_the_hour_is_found(self):
+        world = World([box_of("web", "exited", 1)])
+        box = self.box(world)
+        self.run_it(box.docker_restart("web"))
+        self.assertEqual(remedy.recent(self.s, "docker_restart", "web", box.here)["outcome"], "fixed")
+        self.assertIsNone(remedy.recent(self.s, "docker_restart", "db", box.here))
+        self.assertIsNone(remedy.recent(self.s, "docker_restart", "web", box.here, now=time.time() + remedy.REPEAT + 5))
+
+
+class TracePage(unittest.TestCase):
+    """The Trace view reads like the terminal chat and always says what is happening now."""
+
+    def chat(self, replies, **kw):
+        s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", log_dir=tempfile.mkdtemp(), **kw)
+        it = iter(replies)
+        chat = autotrace.Chat("c1", "alice", s, lambda line: None)
+        with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")), World([box_of("web")]).on():
+            chat.ask("why?", "")
+        return chat
+
+    def test_every_event_says_when_so_the_page_can_time_each_step(self):
+        chat = self.chat([call("docker_list"), {"role": "assistant", "content": "fine"}])
+        kinds = [e["t"] for e in chat.events]
+        self.assertEqual(kinds, ["ask", "turn", "step", "result", "turn"])
+        self.assertTrue(all(isinstance(e["at"], float) and abs(e["at"] - time.time()) < 60 for e in chat.events))
+        step, result = chat.events[2], chat.events[3]
+        self.assertLessEqual(step["at"], result["at"])
+        self.assertTrue(result["ok"])
+
+    def test_a_step_that_fails_still_ends_so_no_line_spins_for_ever(self):
+        chat = self.chat([call("docker_inspect", container="web"), call("docker_inspect", container="bad name!"),
+                          {"role": "assistant", "content": "fine"}])
+        results = [e for e in chat.events if e["t"] == "result"]
+        self.assertEqual(len(results), len([e for e in chat.events if e["t"] == "step"]))
+        self.assertEqual([e["ok"] for e in results], [False, False])     # the pretend host gave nothing to read; a bad name
+        self.assertIn("The tool failed", chat.outputs[1])
+        self.assertIn("Refused", chat.outputs[2])
+
+    def test_the_page_is_told_which_turn_of_how_many_and_the_time_allowed(self):
+        chat = self.chat([call("docker_list"), {"role": "assistant", "content": "fine"}], max_steps=7, max_seconds=120)
+        turns = [e for e in chat.events if e["t"] == "turn"]
+        self.assertEqual([(e["n"], e["of"], e["limit"]) for e in turns], [(1, 7, 120), (2, 7, 120)])
+
+    def test_a_terminal_is_not_asked_for_turns(self):
+        ui = UI()
+        self.assertFalse(hasattr(ui, "turn"))
+        sess = engine.Session(Settings(llm_url="http://x", llm_model="m", kube_dir="/none"), ui)
+        with mock.patch.object(llm, "chat", lambda *a, **k: ({"role": "assistant", "content": "ok"}, "stop")):
+            sess.ask("q")
+        self.assertEqual(sess.messages[-1]["content"], "ok")
+
+    def test_the_view_is_a_terminal_with_a_status_line(self):
+        page = webpage.INDEX
+        for part in ('class="term"', 'id="talk" class="term-body"', 'id="question" rows="1"', 'class="term-status" role="status"',
+                     'id="st-state"', 'id="st-turn"', 'id="st-bar"', 'id="st-time"', 'id="stop"', 'id="new"', 'id="report"',
+                     'id="case"', 'id="host"', 'id="context"', 'id="trace-auto"', 'id="back-mine"'):
+            self.assertIn(part, page)
+        for gone in ('class="trail"', 'id="stage-1"', 'Case so far', 'id="case-cause"', 'class="bubble"', 'id="trace-title"'):
+            self.assertNotIn(gone, page)                                 # each thing is said in one place now
+        text = "\n".join(v for v in vars(webpage).values() if isinstance(v, str))
+        for part in ("function drawStatus()", "turn \" + trace.turn + \" of \"", "Thinking about what to check next",
+                     "writing the answer", "@keyframes spin", "prefers-reduced-motion", "var follow = true"):
+            self.assertIn(part, text)
+        for gone in ("drawTrail", "function stage(", ".chips", "confirm(", "alert("):
+            self.assertNotIn(gone, text)
+
+    def test_a_finished_answer_never_keeps_a_thinking_line(self):
+        """Sending the next question made the page busy before its first event came: the answer above then showed
+        "Thinking about what to check next" with a spinner, and kept it for good."""
+        for part in ('if (turn) turn.think.hidden = true;', "turn.over = true;", "var thinking = busy && !turn.over && !open"):
+            self.assertIn(part, webpage.JS)
+
+    def test_the_events_answer_carries_the_hubs_clock(self):
+        source = inspect.getsource(web)
+        self.assertIn('"now": round(time.time(), 1)', source)
+
+
+class FixGate(unittest.TestCase):
+    """The chat's side of a fix: what the person is asked, and what the model is told."""
+
+    def go(self, replies, ui, world, **kw):
+        kw.setdefault("fix_watch_minutes", 0)
+        kw.setdefault("log_dir", tempfile.mkdtemp())
+        s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", **kw)
+        it = iter(replies)
+        sess = engine.Session(s, ui, toolbox=tools.Toolbox(s, clusters=ONE))
+        with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")), world.on():
+            sess.ask("q")
+        return sess
+
+    def told(self, sess):
+        return [m["content"] for m in sess.messages if m["role"] == "tool"]
+
+    def done(self):
+        return {"role": "assistant", "content": "finished"}
+
+    def test_the_person_sees_what_was_checked_before_saying_yes(self):
+        ui, world = UI(True), World([box_of("web", "exited", 137)])
+        self.go([call("docker_restart", container="web", reason="it exited"), self.done()], ui, world)
+        change = ui.changes[0]
+        self.assertIn("exited with exit code 137", change.checked[0])
+        self.assertTrue(change.effect and change.undo)
+        self.assertEqual(world.ran, [["docker", "restart", "web"]])
+
+    def test_a_refused_fix_is_shown_to_the_person_and_never_asked(self):
+        ui, world = UI(True), World(objects=shop(ready=1))
+        sess = self.go([call("k8s_delete_pod", pod="web-1", namespace="shop", reason="r"), self.done()], ui, world)
+        self.assertEqual((ui.asked, world.ran), ([], []))
+        title, why, instead = ui.refusals[0]
+        self.assertIn("only ready pod", why)
+        self.assertIn("rolling restart", instead)
+        self.assertIn("Refused:", self.told(sess)[0])
+        self.assertIn("do not try the same change another way", self.told(sess)[0])
+
+    def test_a_fix_that_did_not_help_is_not_offered_again(self):
+        ui, world = UI(True), World([box_of("web", "exited", 137)])
+        world.after["web"] = "exited"
+        again = call("docker_restart", container="web", reason="once more")
+        with mock.patch.object(remedy.time, "sleep", lambda s: None), mock.patch.object(remedy, "WATCH_EVERY", 0), \
+                mock.patch.object(remedy, "FIRST_LOOK", 0):
+            sess = self.go([call("docker_restart", container="web", reason="r"), again, self.done()], ui, world, fix_watch_minutes=1)
+        self.assertEqual(len(world.ran), 1)
+        self.assertEqual(len(ui.asked), 1)
+        self.assertIn("did not help", self.told(sess)[0])
+        self.assertIn("already run in this conversation", self.told(sess)[1])
+        self.assertIn("Not fixed: web is exited", " ".join(ui.steps))
+
+    def test_the_same_fix_made_earlier_by_someone_is_pointed_out(self):
+        ui, world, logs = UI(True), World([box_of("web", "exited", 1)]), tempfile.mkdtemp()
+        self.go([call("docker_restart", container="web", reason="r"), self.done()], ui, world, log_dir=logs)
+        world.containers["web"]["State"]["Status"] = "exited"
+        self.go([call("docker_restart", container="web", reason="r"), self.done()], ui, world, log_dir=logs)   # a new chat
+        self.assertIn("NOTE: the same fix was run", ui.changes[1].checked[-1])
+        self.assertEqual(len(world.ran), 2)   # pointed out, not forbidden: the person decides
+
+    def test_the_last_fix_can_be_put_back_once(self):
+        ui, world = UI(True), World([box_of("web", "exited", 1)])
+        sess = self.go([call("docker_start", container="web", reason="r"), self.done()], ui, world)
+        with world.on():
+            self.assertEqual(sess.undo(), "Put back: Start container web.")
+            self.assertEqual(world.ran, [["docker", "start", "web"], ["docker", "stop", "web"]])
+            self.assertEqual(ui.changes[-1].title, "Stop container web")          # asked like any fix
+            self.assertEqual(sess.undo(), "There is no fix from this host to put back.")
+        first, back = sorted(remedy.records(sess.s), key=lambda r: bool(r.get("puts_back")))
+        self.assertTrue(first["undone"])
+        self.assertEqual(back["puts_back"], first["id"])
+        self.assertIn("put back an earlier fix", sess.note)
+
+    def test_putting_back_asks_first_and_a_no_changes_nothing(self):
+        ui, world = UI(True), World([box_of("web", "exited", 1)])
+        sess = self.go([call("docker_start", container="web", reason="r"), self.done()], ui, world)
+        ui.answer = False
+        with world.on():
+            self.assertEqual(sess.undo(), "Nothing was changed.")
+        self.assertEqual(len(world.ran), 1)
+
+    def test_a_restart_has_nothing_to_put_back(self):
+        ui, world = UI(True), World([box_of("web")])
+        sess = self.go([call("docker_restart", container="web", reason="r"), self.done()], ui, world)
+        with world.on():
+            self.assertIn("has nothing to put back", sess.undo())
+
+    def test_time_spent_watching_does_not_use_up_the_question(self):
+        ui, world = UI(True), World([box_of("web", "exited", 1)])
+        clock = Ticks()
+
+        def watched(*a, **k):
+            clock.now += 600                                             # the watch took ten minutes
+            return "fixed", "web is running", "Done, and it held."
+        with mock.patch.object(engine.time, "monotonic", clock.clock), mock.patch.object(remedy, "carry_out", watched):
+            sess = self.go([call("docker_restart", container="web", reason="r"), call("docker_logs", container="web"), self.done()],
+                           ui, world, max_seconds=300)
+        self.assertEqual(sess.messages[-1]["content"], "finished")
+        self.assertEqual(ui.notices, [])                                 # no "reached the time limit"
+
+    def test_the_terminal_prompt_shows_every_part(self):
+        world = World([box_of("web", "exited", 137, oom=True)])
+        with world.on():
+            change = tools.Toolbox(Settings(), clusters={}).docker_restart("web")
+        out = io.StringIO()
+        asked = []
+
+        def types_the_word(prompt):
+            asked.append(prompt)
+            return prompt.split()[1].upper() + " "   # the word shown, typed in capitals with a stray space
+        with redirect_stdout(out), mock.patch.object(cli.sys.stdin, "isatty", lambda: True), \
+                mock.patch("builtins.input", types_the_word):
+            ui = cli.Terminal()
+            self.assertTrue(ui.approve(change.title, "it was killed for memory", "docker restart web", change))
+            self.assertIn(asked[0].split()[1], cli.WORDS)
+            ui.refused("Delete pod web-1", "it is the only ready pod", "a rolling restart")
+            ui.spinner.stop()
+        text = out.getvalue()
+        for part in ("== Fix proposed ==", "Action:  Restart container web", "Why:     it was killed",
+                     "Checked: it exists and is exited with exit code 137, killed for memory",
+                     "Effect:  starts it again", "Undo:    docker stop web", "Command: docker restart web",
+                     "== Fix not offered ==", "Refused: it is the only ready pod", "Instead: a rolling restart"):
+            self.assertIn(part, text)
+        self.assertLessEqual(max(len(row) for row in text.splitlines()), 90)
+
+    def test_only_the_word_shown_runs_a_fix(self):
+        for typed in ("yes", "y", "", "ok", "YES", "run"):
+            with redirect_stdout(io.StringIO()), mock.patch.object(cli.sys.stdin, "isatty", lambda: True), \
+                    mock.patch("builtins.input", lambda prompt: typed):
+                self.assertFalse(cli.Terminal().approve("t", "r", "c", None), typed)
+        shown = set()
+        with redirect_stdout(io.StringIO()), mock.patch.object(cli.sys.stdin, "isatty", lambda: True), \
+                mock.patch("builtins.input", lambda prompt: shown.add(prompt.split()[1]) or "another"):
+            for _ in range(60):
+                cli.Terminal().approve("t", "r", "c", None)
+        self.assertGreater(len(shown), 10)                               # a different word from one fix to the next
+        self.assertEqual(len(set(cli.WORDS)), len(cli.WORDS))
+        self.assertFalse({"yes", "y", "no", "ok", "run", "skip"} & set(cli.WORDS))
+        self.assertTrue(all(w.isalpha() and w.islower() and 4 <= len(w) <= 8 for w in cli.WORDS))
+
+    def test_piped_input_can_never_say_yes(self):
+        with redirect_stdout(io.StringIO()), mock.patch.object(cli.sys.stdin, "isatty", lambda: False):
+            self.assertFalse(cli.Terminal().approve("t", "r", "c", None))
+
+    def test_the_list_of_fixes_reads_oldest_first(self):
+        s = Settings(log_dir=tempfile.mkdtemp())
+        self.assertIsNone(cli.fixes(s, out=lambda line: self.assertEqual(line, "No fix has been made yet.")))
+        for n, title in enumerate(("first", "second")):
+            remedy.note(s, str(n), "approved", title=title, by="pat", lane="h")
+            with open(os.path.join(remedy.folder(s), config.here() + ".jsonl")) as f:
+                rows = f.read().splitlines()
+            rows[-1] = json.dumps({**json.loads(rows[-1]), "time": int(time.time()) - 7200 * (1 - n) - 10})
+            with open(os.path.join(remedy.folder(s), config.here() + ".jsonl"), "w") as f:
+                f.write("\n".join(rows) + "\n")
+        said = []
+        cli.fixes(s, out=said.append)
+        self.assertIn("first", said[0])
+        self.assertIn("second", said[1])
+        self.assertIn("Ending not known: the watch was cut off", said[0])   # two hours old and no ending was written
+        self.assertIn("Still being watched", said[1])                    # approved seconds ago, no ending yet
+
+    def test_the_launcher_says_who_is_at_the_terminal(self):
+        proxies = type("P", (), {"found": "", "current": ""})()
+        with mock.patch.object(launcher.getpass, "getuser", lambda: "pat"):
+            self.assertIn("TS_OPERATOR=pat", launcher.exec_args(proxies))
+        with mock.patch.object(launcher.getpass, "getuser", lambda: "odd name;x"):
+            self.assertIn("TS_OPERATOR=", launcher.exec_args(proxies))
+        with mock.patch.dict(os.environ, {"TS_OPERATOR": "pat"}):
+            self.assertEqual(cli.Terminal().who, "pat")
+        with mock.patch.dict(os.environ, {"TS_OPERATOR": ""}):
+            self.assertEqual(cli.Terminal().who, "someone at a terminal")
+
+
+class Inline:
+    """A thread that runs at once, where it is started: a fix on the other host is done before its answer comes back."""
+
+    def __init__(self, target=None, daemon=None):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+
+class Wire:
+    """The hub host-01 and the agent host-02 in one process. What the hub asks goes straight to the agent, which
+    answers as host-02; everything that crossed is kept in `sent`."""
+
+    def __init__(self, test, world, logs=None, threads=False, **agent_settings):
+        self.sent, self.world, self.names = [], world, threading.local()
+        self.cut = set()        # requests that get no answer
+        self.lose = set()       # requests that are carried out, but whose answer is lost
+        logs = logs or tempfile.mkdtemp()
+        common = dict(hub_host="host-01=10.0.0.11", agent_hosts=("host-02",), agent_key="k", log_dir=logs, fix_watch_minutes=0)
+        self.hub_s = Settings(llm_url="http://x", llm_model="m", kube_dir="/none", **common)
+        stack = contextlib.ExitStack()
+        test.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(config.socket, "gethostname", lambda: getattr(self.names, "host", "host-01")))
+        stack.enter_context(world.on())
+        stack.enter_context(mock.patch.object(hosts, "ask", self.ask))
+        stack.enter_context(mock.patch.object(hosts, "POLL", 0))
+        stack.enter_context(mock.patch.object(hosts.time, "sleep", lambda seconds: None))
+        if threads:   # the other host really works in the background, as host-02
+            real = threading.Thread
+
+            def thread(target=None, daemon=None):
+                def run():
+                    self.names.host = "host-02"
+                    target()
+                return real(target=run, daemon=daemon)
+            stack.enter_context(mock.patch.object(hosts.threading, "Thread", thread))
+        else:
+            stack.enter_context(mock.patch.object(hosts.threading, "Thread", Inline))
+        self.names.host = "host-02"
+        self.logged = []
+        self.agent = hosts.Agent(Settings(**{**common, **agent_settings}), self.logged.append)
+        self.names.host = "host-01"
+        self.box = tools.Toolbox(self.hub_s, clusters=ONE)
+
+    def ask(self, settings, host, tool, args=None, timeout=90):
+        self.sent.append((tool, json.loads(json.dumps(args or {}))))    # as it would cross the wire
+        if host != "host-02" or tool in self.cut:
+            raise hosts.Unreachable(f"{host} did not answer on port 8001: timed out")
+        self.names.host = "host-02"
+        try:
+            ok, text = self.agent.run(tool, args or {})
+        finally:
+            self.names.host = "host-01"
+        if tool in self.lose:
+            self.lose.discard(tool)
+            raise hosts.Unreachable(f"{host} did not answer on port 8001: timed out")
+        return text
+
+    def fix(self, tool, **args):
+        t = self.box.tools[tool]
+        return t.fn(**t.check({"host": "host-02", "reason": "r", **args}))
+
+
+class FixOnAnotherHost(unittest.TestCase):
+    """From the hub, a fix of another host's Docker or Swarm: that host looks, builds the command, runs and watches."""
+
+    def carry(self, wire, change, sleep=None, **more):
+        self.said, self.logged = [], []
+        return remedy.carry_out(wire.hub_s, change, "pat", "because", self.said.append, self.logged.append,
+                                sleep=sleep or (lambda seconds: None), **more)
+
+    def test_the_other_host_looks_and_the_hub_shows_what_it_saw(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        self.assertEqual(change.title, "On host host-02: Restart container web")
+        self.assertEqual((change.lane, change.command, change.kind), ("host-02", "docker restart web", "docker_restart"))
+        self.assertIn("exited with exit code 137", change.checked[0])
+        self.assertTrue(change.effect and change.undo)
+        self.assertEqual(wire.world.ran, [])                             # looking changed nothing
+        self.assertEqual(wire.sent, [("_fix_look", {"kind": "docker_restart", "args": {"container": "web"}})])
+        self.assertEqual(change.argv, [])                                # the hub holds no command it could run itself
+        self.assertTrue(any("The hub asked what this fix would do: Restart container web" in line for line in wire.logged))
+
+    def test_nothing_the_hub_sends_is_a_command(self):
+        wire = Wire(self, World([box_of("web", "exited", 1)]))
+        self.carry(wire, wire.fix("docker_start", container="web"))
+        for tool, args in wire.sent:
+            self.assertLessEqual(set(args), {"kind", "args", "before", "who", "reason", "stop", "ref", "job", "after"}, tool)
+            self.assertNotIn("docker start", json.dumps(args))
+        for kind, args in (("docker_exec", {"container": "web"}), ("k8s_scale", {"cluster": "a"}), ("shell", {"command": "rm -rf /"}),
+                           ("docker_restart", {"container": "web; rm -rf /"}), ("docker_restart", {}), ("swarm_scale", {"service": "x", "replicas": "many"})):
+            ok, text = wire.agent.run("_fix_start", {"kind": kind, "args": args, "before": {}, "ref": "a" * 16, "who": "pat"})
+            self.assertIn("refused", json.loads(text), (kind, args))
+        self.assertEqual(wire.world.ran, [["docker", "start", "web"]])   # only the one that was approved
+
+    def test_once_approved_the_other_host_runs_it_and_keeps_its_own_record(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        outcome, detail, told = self.carry(wire, wire.fix("docker_restart", container="web"))
+        self.assertEqual(wire.world.ran, [["docker", "restart", "web"]])
+        self.assertEqual(outcome, "not watched")                         # these settings watch for 0 minutes
+        record = remedy.records(wire.hub_s)[0]                           # the log folder is shared here
+        self.assertEqual((record["host"], record["lane"], record["by"], record["via"], record["command"]),
+                         ("host-02", "host-02", "pat", "host-01", "docker restart web"))
+        self.assertIn("through the hub host-01", remedy.line(record))
+        self.assertIn("Done.", self.said)
+        self.assertIn("pat approved: On host host-02: Restart container web. host-02 runs it: docker restart web", self.logged)
+        self.assertTrue(any("pat approved: Restart container web. Ran: docker restart web" in line for line in wire.logged))
+        self.assertFalse(os.listdir(os.path.join(remedy.folder(wire.hub_s), "locks")))
+
+    def test_it_is_watched_there_and_the_hub_hears_each_line(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]), threads=True, fix_watch_minutes=1 / 60)
+        with mock.patch.object(remedy, "FIRST_LOOK", 0), mock.patch.object(remedy, "WATCH_EVERY", 0.05), \
+                mock.patch.object(hosts.Job, "sleep", lambda self, seconds: time.sleep(min(seconds, 0.05))):
+            outcome, detail, told = self.carry(wire, wire.fix("docker_restart", container="web"), sleep=lambda s: time.sleep(0.05))
+        self.assertEqual(outcome, "fixed")
+        self.assertIn("web is running", detail)
+        self.assertIn("held for 1 s", told)
+        self.assertTrue(self.said[0].startswith("Done. Watching for 1 s; Ctrl-C stops the watch, not the change."))
+        self.assertEqual(len([x for x in self.said if "web is running" in x]), 1)
+        self.assertEqual(remedy.records(wire.hub_s)[0]["outcome"], "fixed")
+        self.assertIn("Fixed: On host host-02: Restart container web: web is running, not restarted since", self.logged)
+
+    def test_nothing_runs_if_it_changed_after_the_person_saw_it(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        wire.world.containers["web"]["State"]["Status"] = "running"      # someone started it meanwhile
+        outcome, detail, told = self.carry(wire, change)
+        self.assertEqual((outcome, wire.world.ran), ("not run", []))
+        self.assertIn("changed after it was proposed (state was exited, now running)", detail)
+        self.assertEqual(remedy.records(wire.hub_s), [])
+
+    def test_a_host_with_changes_switched_off_refuses_and_protected_names_hold_there(self):
+        wire = Wire(self, World([box_of("web", "exited", 1)]), allow_changes=False)
+        with self.assertRaises(tools.Refused) as e:
+            wire.fix("docker_start", container="web")
+        self.assertIn("changes are switched off on host-02", str(e.exception))
+        wire = Wire(self, World([box_of("db", "exited", 1)]), protected_names=("db",))
+        with self.assertRaises(tools.Refused) as e:
+            wire.fix("docker_start", container="db")
+        self.assertIn("db is protected", str(e.exception))
+        self.assertEqual(wire.world.ran, [])
+
+    def test_a_refusal_there_reads_the_same_here(self):
+        wire = Wire(self, World([box_of("web")]))
+        with self.assertRaises(tools.Refused) as e:
+            wire.fix("docker_start", container="web")
+        self.assertEqual(e.exception.why, "web is already running: there is nothing to start")
+        task = box_of("task", labels={"com.docker.swarm.service.name": "shop"})
+        with self.assertRaises(tools.Refused) as e:
+            Wire(self, World([task])).fix("docker_restart", container="task")
+        self.assertIn("restart or scale the Swarm service shop", e.exception.instead)
+
+    def test_an_older_tracer_or_a_silent_host_is_said_plainly(self):
+        wire = Wire(self, World([box_of("web", "exited", 1)]))
+        with mock.patch.object(wire.agent, "run", lambda tool, args: (False, f"Refused: {tool} is not a tool this agent answers.")):
+            with self.assertRaises(tools.Refused) as e:
+                wire.fix("docker_start", container="web")
+        self.assertIn("older than this one", e.exception.why)
+        self.assertEqual(e.exception.instead, "run ./ts on host-02")
+        wire.cut.add("_fix_look")
+        with self.assertRaises(tools.Refused) as e:
+            wire.fix("docker_start", container="web")
+        self.assertIn("host-02 could not be asked", e.exception.why)
+
+    def test_stopping_at_the_hub_stops_the_watch_there_and_the_fix_stays(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]), threads=True, fix_watch_minutes=5)
+        calls = []
+
+        def sleep(seconds):                                             # the person presses Ctrl-C or Stop at the third wait
+            calls.append(seconds)
+            time.sleep(0.05)
+            if len(calls) == 3:
+                raise KeyboardInterrupt
+        with mock.patch.object(remedy, "FIRST_LOOK", 0):
+            outcome, detail, told = self.carry(wire, wire.fix("docker_restart", container="web"), sleep=sleep)
+        self.assertEqual(outcome, "watch stopped")
+        self.assertEqual(wire.world.ran, [["docker", "restart", "web"]])
+        self.assertIn("_fix_stop", [tool for tool, _ in wire.sent])
+        self.assertEqual(remedy.records(wire.hub_s)[0]["outcome"], "watch stopped")   # the other host wrote the ending
+        self.assertIn("not confirmed", told)
+
+    def test_a_host_that_goes_quiet_while_it_watches_is_not_confirmed(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        wire.cut.add("_fix_follow")
+        with mock.patch.object(hosts, "LOST", 0):
+            outcome, detail, told = self.carry(wire, change)
+        self.assertEqual(outcome, "watch stopped")
+        self.assertIn("host-02 stopped answering while it watched", detail)
+        self.assertEqual(wire.world.ran, [["docker", "restart", "web"]])  # it did run: the hub must not say otherwise
+        self.assertNotIn("Not run", told)
+
+    def test_a_lost_answer_is_never_reported_as_not_run(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        wire.lose.add("_fix_start")                                      # it started there, but the hub never heard
+        outcome, detail, told = self.carry(wire, change)
+        self.assertEqual((outcome, wire.world.ran), ("not watched", [["docker", "restart", "web"]]))
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        wire.cut.add("_fix_start")                                       # it never arrived: the other host knows no such fix
+        outcome, detail, told = self.carry(wire, change)
+        self.assertEqual((outcome, wire.world.ran), ("not run", []))
+
+    def test_asking_twice_runs_it_once(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        asked = {"kind": "docker_restart", "args": {"container": "web"}, "before": change.before, "who": "pat", "ref": "b" * 16}
+        first = json.loads(wire.ask(wire.hub_s, "host-02", "_fix_start", asked))
+        wire.world.containers["web"]["State"]["Status"] = "exited"
+        second = json.loads(wire.ask(wire.hub_s, "host-02", "_fix_start", asked))
+        self.assertEqual((first["job"], second["job"]), ("b" * 16, "b" * 16))
+        self.assertEqual(len(wire.world.ran), 1)
+
+    def test_putting_it_back_is_built_there_from_its_own_record(self):
+        wire = Wire(self, World([box_of("web", "exited", 1)]))
+        self.carry(wire, wire.fix("docker_start", container="web"))
+        record = remedy.to_undo(wire.hub_s)                              # the hub's /undo finds what it made on host-02
+        self.assertEqual((record["host"], record["via"]), ("host-02", "host-01"))
+        wire.sent.clear()
+        back = wire.box.undo_for(record)
+        self.assertEqual((back.title, back.command), ("On host host-02: Stop container web", "docker stop web"))
+        self.assertEqual(wire.sent, [("_fix_look", {"kind": "undo", "args": {"fix": record["id"]}})])
+        outcome, _, _ = self.carry(wire, back, puts_back=record["id"])
+        self.assertEqual(wire.world.ran, [["docker", "start", "web"], ["docker", "stop", "web"]])
+        first, undo = sorted(remedy.records(wire.hub_s), key=lambda r: bool(r.get("puts_back")))
+        self.assertTrue(first["undone"])
+        self.assertEqual((undo["puts_back"], undo["host"]), (first["id"], "host-02"))
+        with self.assertRaises(tools.Refused) as e:                      # once is all
+            wire.box.undo_for(first)
+        self.assertIn("already been put back", e.exception.why)
+        with self.assertRaises(tools.Refused):
+            wire.box._fix_there("host-02", "undo", {"fix": "no-such-fix"})
+
+    def test_a_swarm_service_on_the_other_host(self):
+        wire = Wire(self, World(services={"shop": {"replicas": 2}}))
+        change = wire.fix("swarm_scale", service="shop", replicas=4)
+        self.assertEqual((change.title, change.command), ("On host host-02: Scale Swarm service shop from 2 to 4",
+                                                          "docker service scale --detach shop=4"))
+        self.carry(wire, change)
+        self.assertEqual(wire.world.services["shop"]["replicas"], 4)
+        back = wire.box.undo_for(remedy.to_undo(wire.hub_s))
+        self.assertEqual(back.title, "On host host-02: Scale Swarm service shop from 4 to 2")
+
+    def test_a_chat_on_the_hub_fixes_the_other_host_only_after_approval(self):
+        for answer, ran in ((False, []), (True, [["docker", "restart", "web"]])):
+            wire, ui = Wire(self, World([box_of("web", "exited", 137)])), UI(answer)
+            it = iter([call("docker_restart", container="web", host="host-02", reason="it exited"),
+                       {"role": "assistant", "content": "finished"}])
+            sess = engine.Session(wire.hub_s, ui, toolbox=wire.box)
+            with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")):
+                sess.ask("q")
+            self.assertEqual(wire.world.ran, ran)
+            self.assertEqual(ui.asked, ["docker restart web"])
+            self.assertEqual(ui.changes[0].title, "On host host-02: Restart container web")
+
+    def test_rebuilding_a_prepared_fix_goes_to_the_same_host_and_checks_everything_again(self):
+        wire = Wire(self, World([box_of("web", "exited", 137)]))
+        change = wire.fix("docker_restart", container="web")
+        self.assertEqual(change.args, {"container": "web", "host": "host-02"})
+        again = wire.box.rebuild(change.kind, change.args)
+        self.assertEqual((again.title, again.lane), (change.title, "host-02"))
+        for kind, args in (("docker_restart", {"container": "web", "host": "host-99"}), ("k8s_scale", {"host": "host-02"}),
+                           ("docker_run", {"container": "web"}), ("docker_restart", {"container": "a b"}), ("k8s_restart", {"cluster": "a", "kind": "secrets", "resource": "x", "namespace": "y"})):
+            with self.assertRaises(tools.BadInput, msg=(kind, args)):
+                wire.box.rebuild(kind, args)
+        patch, s = on("host-01", allow_changes=False)
+        with patch, self.assertRaises(tools.BadInput) as e:
+            tools.Toolbox(s, clusters={}).rebuild("docker_restart", {"container": "web"})
+        self.assertIn("switched off", str(e.exception))
+
+
+def account(password=b"right password"):
+    salt = "00" * 16
+    return "pbkdf2.1000." + salt + "." + hashlib.pbkdf2_hmac("sha256", password, bytes.fromhex(salt), 1000).hex()
+
+
+class FixOnThePage(unittest.TestCase):
+    """On the page the model can only prepare a fix. It runs when an approver looks at it again and sends back the
+    word that look showed."""
+
+    def site(self, **more):
+        kw = dict(llm_url="http://x", llm_model="m", kube_dir="/none", log_dir=tempfile.mkdtemp(), fix_watch_minutes=0,
+                  web_users=f"pat:{account()},sam:{account()}", web_approvers=("pat",), hub_host=config.here())
+        self.s = Settings(**{**kw, **more})
+        self.logged = []
+        with mock.patch.object(web.AutoTrace, "_work", lambda self: None):
+            return web.Site(self.s, self.logged.append)
+
+    def trace(self, site, world, user="pat", calls=None, after="It held."):
+        """`user` asks on the page and the model answers with `calls`; the world and the model stay in place for
+        what follows. Returns the chat, idle."""
+        calls = calls or [call("docker_restart", container="web", reason="it exited")]
+        replies = iter([*calls, {"role": "assistant", "content": "Cause: it exited.\nFix: prepared."},
+                        {"role": "assistant", "content": after}, {"role": "assistant", "content": after}])
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(llm, "chat", lambda *a, **k: (next(replies), "stop")).start()
+        self.addCleanup(world.on().close)
+        chat = site.chat(user)
+        chat.ask("web is down, fix it", "")
+        return chat
+
+    def settle(self, chat):
+        with chat.cond:
+            end = time.time() + 20
+            while chat.busy and time.time() < end:
+                chat.cond.wait(0.5)
+        self.assertFalse(chat.busy)
+
+    def of(self, chat, kind):
+        return [e for e in chat.events if e["t"] == kind]
+
+    def test_what_the_model_asks_for_is_only_prepared_and_nothing_changes(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world)
+        self.assertEqual(world.ran, [])
+        fix = self.of(chat, "fix")[0]
+        self.assertEqual((fix["n"], fix["title"], fix["command"], fix["why"]), (1, "Restart container web", "docker restart web", "it exited"))
+        self.assertIn("exited with exit code 137", fix["checked"][0])
+        self.assertTrue(fix["effect"] and fix["undo"])
+        told = [m["content"] for m in chat.session.messages if m["role"] == "tool"][0]
+        self.assertIn("Prepared, not run", told)
+        self.assertEqual(remedy.records(self.s), [])
+        self.assertTrue(any("Fix prepared, nothing run: Restart container web" in line for line in self.logged))
+        self.assertNotIn("word", fix)                                    # the word belongs to a look by an approver, not to the card
+
+    def test_it_runs_only_when_the_approver_sends_back_the_word_shown(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world)
+        shown = site.review("pat", chat, {"n": 1})
+        self.assertIn(shown["word"], remedy.WORDS)
+        self.assertEqual((shown["title"], shown["command"], shown["back"]), ("Restart container web", "docker restart web", False))
+        self.assertEqual(world.ran, [])                                  # looking again changed nothing
+        for wrong in ("yes", ""):
+            with self.assertRaises(tools.BadInput) as e:
+                chat.decide("pat", shown["token"], wrong)
+            self.assertIn("not the word shown", str(e.exception))
+        self.assertEqual(world.ran, [])
+        chat.decide("pat", shown["token"], f" {shown['word'].upper()} ")
+        self.settle(chat)
+        self.assertEqual(world.ran, [["docker", "restart", "web"]])
+        record = remedy.records(self.s)[0]
+        self.assertEqual((record["by"], record["title"], record["reason"]), ("pat (page)", "Restart container web", "it exited"))
+        run, end = self.of(chat, "fixrun")[0], self.of(chat, "fixend")[0]
+        self.assertEqual((run["n"], run["by"], run["d"], run["back"]), (1, "pat", "Restart container web", False))
+        self.assertEqual((end["outcome"], end["label"]), ("not watched", "Done, not watched"))
+        self.assertEqual(chat.who, "pat")
+        said = [m["content"] for m in chat.session.messages if m["role"] == "user"][-1]
+        self.assertIn("The operator approved the fix you prepared: Restart container web", said)
+        self.assertEqual(chat.session.messages[-1]["content"], "It held.")   # the model says what the result means
+        self.assertTrue(any("pat (page) approved: Restart container web. Ran: docker restart web" in line for line in self.logged))
+        self.assertTrue(any("pat typed a wrong word" in line for line in self.logged))
+
+    def test_only_an_account_named_as_approver_may_open_or_run_a_fix(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world)
+        with self.assertRaises(tools.BadInput) as e:
+            site.review("sam", chat, {"n": 1})
+        self.assertIn("may look, but not approve", str(e.exception))
+        shown = site.review("pat", chat, {"n": 1})
+        with self.assertRaises(tools.BadInput):                          # the word is for the person who opened it
+            chat.decide("sam", shown["token"], shown["word"])
+        self.assertEqual(world.ran, [])
+        self.assertIn("fix-run", inspect.getsource(web))
+        self.assertIn("if user not in site.approvers:", inspect.getsource(web))   # checked again where it is run
+
+    def test_someone_who_is_not_an_approver_gets_no_fix_tools_at_all(self):
+        site = self.site()
+        self.assertEqual(site.approvers, {"pat"})
+        self.assertIn("docker_restart", site.chat("pat").session.box.tools)
+        self.assertNotIn("docker_restart", site.chat("sam").session.box.tools)
+
+    def test_the_page_looks_only_unless_approvers_are_named(self):
+        for more in ({"web_approvers": ()}, {"web_approvers": ("ghost",)}, {"allow_changes": False}):
+            site = self.site(**more)
+            self.assertEqual(site.approvers, set(), more)
+            self.assertNotIn("docker_restart", site.chat("pat").session.box.tools)
+            self.assertFalse(autotrace.prepares(self.s) and site.approvers)
+        with mock.patch.dict(os.environ, {"WEB_APPROVERS": " pat , sam "}):
+            self.assertEqual(config.load().web_approvers, ("pat", "sam"))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WEB_APPROVERS", None)
+            self.assertEqual(config.load().web_approvers, ())            # the default: nobody
+
+    def test_a_word_is_for_one_look_and_does_not_last(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world)
+        first = site.review("pat", chat, {"n": 1})
+        second = site.review("pat", chat, {"n": 1})                      # opened again: the first look is over
+        with self.assertRaises(tools.BadInput) as e:
+            chat.decide("pat", first["token"], first["word"])
+        self.assertIn("has ended", str(e.exception))
+        third = site.review("pat", chat, {"n": 1})
+        for _ in range(autotrace.WRONG):
+            with self.assertRaises(tools.BadInput):
+                chat.decide("pat", third["token"], "yes")
+        with self.assertRaises(tools.BadInput) as e:                     # three wrong words closed it
+            chat.decide("pat", third["token"], third["word"])
+        self.assertIn("has ended", str(e.exception))
+        late = site.review("pat", chat, {"n": 1})
+        with mock.patch.object(autotrace.time, "time", lambda now=time.time(): now + autotrace.REVIEW + 1):
+            with self.assertRaises(tools.BadInput):
+                chat.decide("pat", late["token"], late["word"])
+        self.assertEqual(world.ran, [])
+        self.assertGreater(len({site.review("pat", chat, {"n": 1})["word"] for _ in range(40)}), 5)   # a new word each look
+
+    def test_opening_a_fix_looks_at_the_thing_as_it_is_now(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world, calls=[call("docker_start", container="web", reason="r")])
+        world.containers["web"]["State"]["Status"] = "running"           # someone started it since the model looked
+        with self.assertRaises(tools.BadInput) as e:
+            site.review("pat", chat, {"n": 1})
+        self.assertIn("It is not offered now: web is already running", str(e.exception))
+        with self.assertRaises(tools.BadInput):
+            site.review("pat", chat, {"n": 7})                           # no such fix in this trace
+
+    def test_nothing_runs_if_it_changes_between_the_look_and_the_word(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world)
+        shown = site.review("pat", chat, {"n": 1})
+        world.containers["web"]["State"]["Status"] = "running"
+        chat.decide("pat", shown["token"], shown["word"])
+        self.settle(chat)
+        self.assertEqual(world.ran, [])
+        end = self.of(chat, "fixend")[0]
+        self.assertEqual(end["outcome"], "not run")
+        self.assertIn("changed after it was proposed", end["d"])
+
+    def test_a_fix_is_approved_once_and_a_failed_one_is_not_offered_again(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        again = call("docker_restart", container="web", reason="once more")
+        chat = self.trace(site, world, calls=[call("docker_restart", container="web", reason="it exited"), again])
+        self.assertEqual(len(self.of(chat, "fix")), 1)                   # asked twice by the model, shown once
+        world.fail.add("restart")
+        shown = site.review("pat", chat, {"n": 1})
+        chat.decide("pat", shown["token"], shown["word"])
+        self.settle(chat)
+        self.assertEqual(self.of(chat, "fixend")[0]["outcome"], "failed to run")
+        with self.assertRaises(tools.BadInput) as e:
+            site.review("pat", chat, {"n": 1})
+        self.assertIn("already approved here", str(e.exception))
+        chat.approve("Restart container web", "r", "docker restart web", chat.session.box.docker_restart("web"))   # prepared anew
+        with self.assertRaises(tools.BadInput) as e:
+            site.review("pat", chat, {"n": 2})
+        self.assertIn("already run in this trace and it ended: failed to run", str(e.exception))
+
+    def test_a_fix_that_is_refused_is_shown_with_the_reason(self):
+        site, world = self.site(), World([box_of("web")])
+        chat = self.trace(site, world, calls=[call("docker_start", container="web", reason="r")])
+        no = self.of(chat, "refused")[0]
+        self.assertEqual((no["d"], no["why"]), ("Start container web", "web is already running: there is nothing to start"))
+        self.assertEqual(self.of(chat, "fix"), [])
+
+    def test_stop_ends_the_watch_and_the_fix_stays_done(self):
+        site, world = self.site(fix_watch_minutes=5), World([box_of("web", "exited", 137)])
+        chat = self.trace(site, world, after="Not confirmed yet.")
+        shown = site.review("pat", chat, {"n": 1})
+        with mock.patch.object(remedy, "FIRST_LOOK", 0):
+            chat.decide("pat", shown["token"], shown["word"])
+            end = time.time() + 20
+            while time.time() < end and not any("web is running" in e["d"] for e in self.of(chat, "watch")):
+                time.sleep(0.02)
+            self.assertEqual(self.of(chat, "watch")[0]["d"], "Done. Watching for 5 min; Stop ends the watch, not the fix.")
+            self.assertTrue(chat.busy)
+            chat.stop()
+            self.settle(chat)
+        self.assertEqual(self.of(chat, "fixend")[0]["outcome"], "watch stopped")
+        self.assertEqual(world.ran, [["docker", "restart", "web"]])
+        self.assertEqual(remedy.records(self.s)[0]["outcome"], "watch stopped")
+        self.assertEqual(chat.session.messages[-1]["content"], "Not confirmed yet.")   # that Stop was for the watch only
+        self.assertFalse(chat.stopped)
+
+    def test_the_list_of_fixes_and_putting_one_back(self):
+        site, world = self.site(), World([box_of("web", "exited", 1)])
+        chat = self.trace(site, world, calls=[call("docker_start", container="web", reason="r")])
+        shown = site.review("pat", chat, {"n": 1})
+        chat.decide("pat", shown["token"], shown["word"])
+        self.settle(chat)
+        row = site.fixes("pat")["fixes"][0]
+        self.assertEqual((row["title"], row["by"], row["ending"], row["can_undo"]), ("Start container web", "pat (page)", "Done, not watched", True))
+        self.assertFalse(site.fixes("sam")["fixes"][0]["can_undo"])      # everyone may read the list; only an approver may undo
+        self.assertFalse(site.fixes("sam")["approver"])
+        with self.assertRaises(tools.BadInput):
+            site.review("sam", chat, {"undo": row["id"]})
+        back = site.review("pat", chat, {"undo": row["id"]})
+        self.assertEqual((back["title"], back["back"], back["why"]), ("Stop container web", True, "puts back what was changed by: Start container web"))
+        chat.decide("pat", back["token"], back["word"])
+        self.settle(chat)
+        self.assertEqual(world.ran, [["docker", "start", "web"], ["docker", "stop", "web"]])
+        self.assertEqual(self.of(chat, "fixrun")[-1]["back"], True)
+        self.assertEqual(self.of(chat, "saved")[-1]["d"], "Put back: Start container web.")
+        rows = site.fixes("pat")["fixes"]
+        self.assertEqual([r["can_undo"] for r in rows], [False, False])  # put back once; the putting back is not undone
+        self.assertTrue(rows[1]["undone"] and rows[0]["puts_back"])
+        with self.assertRaises(tools.BadInput) as e:
+            site.review("pat", chat, {"undo": row["id"]})
+        self.assertIn("can't be put back", str(e.exception))
+
+    def test_only_the_latest_fix_on_a_thing_can_be_put_back(self):
+        def record(n, name, outcome="fixed", undo="docker stop x", **more):
+            return {"id": str(n), "time": n, "lane": "h", "name": name, "outcome": outcome, "undo": undo, **more}
+        found = [record(1, "web"), record(2, "web"), record(3, "db", undo=""), record(4, "api", outcome="not run"),
+                 record(5, "cache", outcome=""), record(6, "old"), record(7, "old", outcome="failed to run"),
+                 record(8, "gone", undone=9), record(9, "back", puts_back="8")]
+        self.assertEqual(remedy.can_undo(found), {"2", "6"})
+
+    def test_an_ending_written_by_another_host_still_finds_its_fix(self):
+        s = Settings(log_dir=tempfile.mkdtemp())
+        with mock.patch.object(config.socket, "gethostname", lambda: "zeta"):
+            remedy.note(s, "f1", "approved", title="Scale", by="pat", lane="c", name="web", undo="x")
+            remedy.note(s, "f1", "ended", outcome="fixed", detail="ok")
+        with mock.patch.object(config.socket, "gethostname", lambda: "alpha"):   # its file is read first
+            remedy.note(s, "f1", "undone", by="sam")
+        self.assertEqual((remedy.records(s)[0]["undone_by"], remedy.records(s)[0]["outcome"]), ("sam", "fixed"))
+
+    def test_an_auto_trace_may_prepare_a_fix_and_never_runs_it(self):
+        site, world = self.site(), World([box_of("web", "exited", 137)])
+        auto = site.health.auto
+        self.assertTrue(auto.prepare)
+        self.assertIn("only prepares the fix", auto.question({"since": 0, "lane": "h", "text": "docker: web: Exited (137)"}))
+        replies = iter([call("docker_restart", container="web", reason="it exited"),
+                        {"role": "assistant", "content": "Cause: it was killed.\nFix: restart prepared."}])
+        marks = {}
+        with mock.patch.object(llm, "chat", lambda *a, **k: (next(replies), "stop")), world.on(), \
+                mock.patch.object(site.health, "mark", lambda k, trace: marks.update({k: trace})):
+            auto.run("k1", {"text": "docker: web: Exited (137)", "lane": site.health.box.here, "since": int(time.time())})
+            self.assertEqual(world.ran, [])
+            self.assertEqual(marks["k1"]["prepared"], "Restart container web")
+            self.assertEqual(autotrace.listing(self.s)[0]["prepared"], "Restart container web")
+            chat = site.chat("pat", marks["k1"]["id"])                   # the approver opens the trace
+            shown = site.review("pat", chat, {"n": 1})
+            self.assertEqual(world.ran, [])
+            more = iter([{"role": "assistant", "content": "It held."}])
+            with mock.patch.object(llm, "chat", lambda *a, **k: (next(more), "stop")):
+                chat.decide("pat", shown["token"], shown["word"])
+                self.settle(chat)
+            self.assertEqual(world.ran, [["docker", "restart", "web"]])
+            self.assertEqual(remedy.records(self.s)[0]["by"], "pat (page)")
+            saved = autotrace.load(self.s, chat.id)                      # the trace file keeps the fix and how it went
+            self.assertEqual([e["t"] for e in saved["events"] if e["t"].startswith("fix")], ["fix", "fixrun", "fixend"])
+            again = autotrace.restore(autotrace.fit(self.s, True), saved, lambda line: None)   # after a restart
+            with self.assertRaises(tools.BadInput) as e:
+                again.review("pat", n=1)
+            self.assertIn("already approved here", str(e.exception))
+        site = self.site(web_approvers=())
+        self.assertFalse(site.health.auto.prepare)
+        self.assertNotIn("prepares", site.health.auto.question({"since": 0, "lane": "h", "text": "x"}))
+
+    def test_the_map_lists_all_containers_of_a_host(self):
+        page = webpage.INDEX
+        for part in ('id="host-pane"', 'id="hp-name"', 'id="hp-count"', 'id="hp-sub"', 'id="hp-find"', 'id="hp-list"', 'id="hp-close"',
+                     "select a square, a host's name or a namespace"):
+            self.assertIn(part, page)
+        for part in ('var PANES = ["problems", "host", "container", "space", "pod"];', "function openHost(name)", "function drawHost()",
+                     'el("button", "name hostname", host.name)', "containers running \\u00b7 list them", "if (hostOpen) drawHost();",
+                     '"/back-to-" + from', "if (key === hostDrawn) return;", "those that need a look come first"):
+            self.assertIn(part, webpage.JS)
+        self.assertNotIn("/api/host", webpage.JS)                        # no new request: the Map already holds every container
+        with mock.patch.object(tools, "run", lambda *a, **k: reply(True, "")):
+            found = watch.local_map(tools.Toolbox(Settings(kube_dir="/none"), clusters={}))
+        self.assertEqual(found["containers"], [])
+        self.assertIn(".mrow .hostname", webpage.CSS)
+
+    def test_every_page_is_a_panel_as_trace_is(self):
+        """Map, What changed and the Library are each one panel that fills the window: a head line, the lines,
+        and a status line. The Wall and Sign in are the same panel."""
+        page, css, js = webpage.INDEX, webpage.CSS, webpage.JS
+        for view in ("map", "changes", "library"):
+            start = page.index(f'<section id="view-{view}" class="view full"')
+            block = page[start:page.index("</section>", start)]
+            for part in ('<div class="term">', '<div class="term-head">', 'class="term-status" role="status"', "st-state"):
+                self.assertIn(part, block, view)
+            self.assertNotIn("<h1", block, view)                         # no page title: the head line says where you are
+            self.assertNotIn('class="card', block, view)                 # and no stack of cards
+        wall = page[page.index('<section id="view-wall"'):page.index('<!-- ===== Library')]
+        login = page[page.index('<main id="login"'):page.index('<div id="app"')]
+        for block in (wall, login):
+            self.assertIn("term-head", block)
+            self.assertIn("term-status", block)
+        for part in ('id="map-sum"', 'id="map-state"', 'id="map-checked"', 'id="map-when"', 'id="changes-span"', 'id="picked-state"',
+                     'id="picked-count"', 'id="doc-state"', 'data-hours="168">/7d', 'data-kind="reports">/reports', 'for="login-user">name&gt;'):
+            self.assertIn(part, page)
+        for part in (".view.full{height:calc(100vh - var(--bar,61px))", ".term-split{", ".pane-side{", ".mrow{", ".prob{", ".cl{", ".li{", ".wrow{",
+                     'body[data-view="map"] #status-pill,body[data-view="map"] #top-checked{display:none}', "@media (max-width:900px){.term-split{flex-direction:column"):
+            self.assertIn(part, css)
+        for part in ("document.body.dataset.view = name;", "function drawDoc(text)", "function wallRow(kind, name, state, cls)", '"/watch-it"', '"/open-the-fix"',
+                     '"/trace-this"', '"[x]"', '$("map-sum").textContent', 'state.querySelector("b").textContent = "all clear"'):
+            self.assertIn(part, js)
+        for gone in ('class="two"', 'class="side-left"', "wallCard(", "bigNumber(", 'el("button", "item', '<h1 class="title">'):
+            self.assertNotIn(gone, page + js)
+        ids = __import__("re").findall(r'id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)))                        # no id twice
+        asked = set(__import__("re").findall(r'\$\("([a-zA-Z0-9-]+)"\)', js))
+        self.assertEqual(sorted(asked - set(ids)), [])                   # the script asks for nothing the page lacks
+
+    def test_the_page_has_the_card_the_word_dialog_and_the_list(self):
+        page = webpage.INDEX
+        for part in ('id="fixes" class="cmd"', 'id="dialog-body"', 'id="only-note"'):
+            self.assertIn(part, page)
+        text = "\n".join(v for v in vars(webpage).values() if isinstance(v, str))
+        for part in ("== Fix prepared ==", "== Fix not offered ==", "function reviewFix(what)", "/fix-review", "/fix-run",
+                     "Review and run", 'run.disabled = input.value.trim().toLowerCase() !== f.word', "watching the fix",
+                     "Stop watching", "/api/fixes", "Fix prepared, not run", ".word{", "user-select:none"):
+            self.assertIn(part, text)
+        for gone in ("confirm(", "alert(", "prompt("):
+            self.assertNotIn(gone, webpage.JS)
+        self.assertNotIn("this page looks only</span>\n        <span class=\"grow\"></span>\n        <button type=\"button\" id=\"new\"", page)
+
+
+COMPOSE = """services:
+  web:
+    image: shop/web:2.4.0
+    environment:
+      DB_TIMEOUT: "5"
+    mem_limit: 512m
+"""
+
+
+class FileEdits(unittest.TestCase):
+    """An edit of a file is a fix like the others: looked at first, shown whole as a diff, written only once
+    approved, as the file's owner, with a copy saved so it can be put back."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()                                   # stands for the host's /
+        os.makedirs(os.path.join(self.root, "apps", "web"))
+        self.s = Settings(host_root=self.root, edit_root=self.root, edit_dirs=("/apps",), file_roots=("/apps",),
+                          log_dir=tempfile.mkdtemp(), fix_watch_minutes=0, kube_dir="/none")
+        self.world = World()
+        self.addCleanup(self.world.on().close)
+        self.said, self.logged = [], []
+
+    def put(self, name, text, folder="apps/web"):
+        path = os.path.join(self.root, folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return "/" + folder + "/" + name
+
+    def text(self, path):
+        with open(self.root + path) as f:
+            return f.read()
+
+    def box(self, **more):
+        return tools.Toolbox(replace(self.s, **more), clusters={})
+
+    def carry(self, change, s=None, **more):
+        return remedy.carry_out(s or self.s, change, "pat", "the limit is too low", self.said.append, self.logged.append, **more)
+
+    def refusal(self, fn):
+        with self.assertRaises(tools.Refused) as e:
+            fn()
+        return e.exception
+
+    def test_an_edit_is_shown_whole_as_a_diff_and_nothing_is_written(self):
+        path = self.put("compose.yaml", COMPOSE)
+        change = self.box().edit_file(path, "    mem_limit: 512m\n", "    mem_limit: 1g\n")
+        self.assertEqual(change.title, "Edit /apps/web/compose.yaml: 1 line out, 1 line in")
+        self.assertIn("-    mem_limit: 512m", change.diff)
+        self.assertIn("+    mem_limit: 1g", change.diff)
+        self.assertTrue(change.diff[0].startswith("--- /apps/web/compose.yaml"))
+        self.assertIn("the lines to replace are in it exactly once", change.checked[0])
+        self.assertIn("YAML can't be fully checked here", change.checked[1])
+        self.assertIn("changes this file only. Nothing is restarted", change.effect)
+        self.assertEqual((change.argv, change.kind, change.name, change.undo), ([], "edit_file", path, "the copy saved first is put back"))
+        self.assertTrue(change.command.startswith("no command: Tracer writes the file itself, as "))
+        self.assertEqual(self.text(path), COMPOSE)                       # looking wrote nothing
+        self.assertFalse(os.path.exists(os.path.join(self.s.log_dir, "fixes")))
+        self.assertEqual(remedy.described(change)["diff"], change.diff)   # the page and another host get the same lines
+
+    def test_once_approved_it_is_written_in_place_with_a_copy_saved_first(self):
+        path = self.put("compose.yaml", COMPOSE)
+        real = self.root + path
+        os.chmod(real, 0o640)
+        before = os.stat(real)
+        change = self.box().edit_file(path, "    mem_limit: 512m\n", "    mem_limit: 1g\n")
+        outcome, detail, told = self.carry(change)
+        self.assertEqual((outcome, detail), ("not watched", "the file is written and nothing was restarted"))
+        self.assertEqual(self.text(path), COMPOSE.replace("512m", "1g"))
+        after = os.stat(real)
+        self.assertEqual((after.st_ino, after.st_uid, stat_mode(after)), (before.st_ino, before.st_uid, 0o640))   # the same file, not a new one
+        record = remedy.records(self.s)[0]
+        copy = os.path.join(self.s.log_dir, "fixes", "backups", record["args"]["copy"])
+        with open(copy) as f:
+            self.assertEqual(f.read(), COMPOSE)                          # as it was
+        self.assertEqual(stat_mode(os.stat(copy)), 0o600)
+        self.assertEqual((record["kind"], record["by"], record["outcome"], record["name"]), ("edit_file", "pat", "not watched", path))
+        self.assertIn("+    mem_limit: 1g", record["diff"])              # the record keeps the edit, to carry it elsewhere
+        self.assertTrue(self.said[0].startswith("Done. Wrote /apps/web/compose.yaml as "))
+        self.assertIn("is saved in logs/fixes/backups/" + record["args"]["copy"], self.said[0])
+        self.assertIn("pat approved: Edit /apps/web/compose.yaml: 1 line out, 1 line in. Tracer writes the file itself.", self.logged)
+        self.assertIn("offer that restart as a separate fix", told)
+
+    def test_it_is_put_back_from_the_saved_copy_unless_it_changed_again(self):
+        path = self.put("compose.yaml", COMPOSE)
+        box = self.box()
+        self.carry(box.edit_file(path, "512m", "1g"))
+        record = remedy.to_undo(self.s)
+        back = box.undo_for(record)
+        self.assertEqual((back.title, back.kind), ("Put /apps/web/compose.yaml back as it was before the edit", "restore_file"))
+        self.assertIn("-    mem_limit: 1g", back.diff)
+        self.assertIn("+    mem_limit: 512m", back.diff)
+        self.assertEqual(self.text(path), COMPOSE.replace("512m", "1g"))  # not yet
+        outcome, detail, _ = self.carry(back, puts_back=record["id"])
+        self.assertEqual((outcome, self.text(path)), ("not watched", COMPOSE))
+        self.assertTrue(remedy.records(self.s)[1]["undone"])
+        self.assertIsNone(remedy.to_undo(self.s))                        # the putting back is not itself put back
+        self.carry(box.edit_file(path, "512m", "2g"))
+        with open(self.root + path, "a") as f:
+            f.write("# someone else's change\n")
+        no = self.refusal(lambda: box.undo_for(remedy.to_undo(self.s)))
+        self.assertIn("was changed again after that edit", no.why)
+        self.assertIn("compare it by hand with logs/fixes/backups/", no.instead)
+        with open(os.path.join(self.s.log_dir, "outside.txt"), "w") as f:
+            f.write("not a copy Tracer saved\n")
+        with open(self.root + path, "rb") as f:
+            as_it_is = tools.Toolbox._sha(f.read())
+        with self.assertRaises(tools.BadInput) as e:                     # only a copy Tracer saved, never another file
+            box.restore_file(path, "../../outside.txt", as_it_is)
+        self.assertIn("That is not a saved copy", str(e.exception))
+
+    def test_where_it_will_not_write(self):
+        box = self.box()
+        ok = self.put("compose.yaml", COMPOSE)
+        for path, why in ((self.put("x.yaml", "a: 1\n", "srv/other"), "is not in a folder Tracer may edit"),
+                          (self.put(".env", "KEY=1\n"), "is a secret file"), (self.put("tls.key", "k\n"), "is a secret file"),
+                          (self.put("config", "[core]\n", "apps/web/.git"), "is inside .git"),
+                          (self.put("package.json", "{}\n", "apps/web/node_modules/x"), "is inside node_modules"),
+                          ("/apps/web/nothing.yaml", "there is no file"), ("/apps/web", "is not an ordinary file"),
+                          ("/apps/../etc/passwd", "is not in a folder Tracer may edit")):
+            self.assertIn(why, self.refusal(lambda: box.edit_file(path, "a", "b")).why, path)
+        self.put("engine.py", "x = 1\n", "apps/tracer/src/troubleshooter")
+        mine = self.put("compose.yaml", COMPOSE, "apps/tracer")
+        self.assertIn("belongs to Tracer itself", self.refusal(lambda: box.edit_file(mine, "512m", "1g")).why)
+        os.symlink(os.path.join(self.root, "srv/other/x.yaml"), os.path.join(self.root, "apps/web/link.yaml"))
+        self.assertIn("is not in a folder Tracer may edit", self.refusal(lambda: box.edit_file("/apps/web/link.yaml", "a: 1", "a: 2")).why)
+        self.put("big.yaml", "a: 1\n" * 300_000)
+        self.assertIn("more than the 1000 kB", self.refusal(lambda: box.edit_file("/apps/web/big.yaml", "a", "b")).why)
+        self.assertIn("edit-dirs is empty", self.refusal(lambda: self.box(edit_dirs=()).edit_file(ok, "512m", "1g")).why)
+        real = os.lstat
+        root_owned = lambda p: os.stat_result((real(p).st_mode, real(p).st_ino, real(p).st_dev, 1, 0, 0, real(p).st_size, 0, 0, 0))
+        with mock.patch.object(tools.os, "lstat", root_owned):
+            self.assertIn("is owned by root", self.refusal(lambda: box.edit_file(ok, "512m", "1g")).why)
+        no = self.refusal(lambda: self.box(edit_root=tempfile.mkdtemp()).edit_file(ok, "512m", "1g"))
+        self.assertIn("is not mounted read-write in Tracer's container", no.why)
+        self.assertIn('add "- /apps:', no.instead)                       # the line to add to compose
+        with mock.patch.object(tools.Toolbox, "_may_write_as", staticmethod(lambda uid: False)):
+            no = self.refusal(lambda: box.edit_file(ok, "512m", "1g"))
+        self.assertIn("may not write as the file's owner", no.why)
+        self.assertIn("add SETUID and SETGID to cap_add", no.instead)
+        self.assertEqual(self.text(ok), COMPOSE)
+
+    def test_programs_are_edited_only_when_that_is_switched_on(self):
+        script = self.put("app.py", "TIMEOUT = 5\nprint(TIMEOUT)\n")
+        no = self.refusal(lambda: self.box().edit_file(script, "TIMEOUT = 5", "TIMEOUT = 30"))
+        self.assertIn("is a program or a script, and editing those is switched off", no.why)
+        self.assertIn("as a diff for the operator to apply", no.instead)
+        change = self.box(edit_code=True).edit_file(script, "TIMEOUT = 5", "TIMEOUT = 30")
+        self.assertIn("it still reads as Python after the edit", change.checked[1])
+        for name in ("run.sh", "Dockerfile", "main.go", "notes"):
+            self.assertIn("switched off", self.refusal(lambda: self.box().edit_file(self.put(name, "a\n"), "a", "b")).why, name)
+        for name in ("app.conf", "web.json", "x.toml", "x.ini", "unit.service", "README.md", "c.yaml", "d.yml"):
+            text = {"web.json": '{"a": 1}\n', "x.toml": "a = 1\n", "x.ini": "[s]\na = 1\n"}.get(name, "a: 1\n")
+            self.assertEqual(self.box().edit_file(self.put(name, text), "1", "2").kind, "edit_file", name)   # settings files: always
+
+    def test_an_edit_that_would_break_the_file_is_not_offered(self):
+        box = self.box(edit_code=True)
+        for name, text, old, new, kind in (("web.json", '{"limit": 5}\n', "5}", "5", "JSON"), ("app.py", "x = (1)\n", "(1)", "(1", "Python"),
+                                           ("x.toml", 'a = "1"\n', '"1"', '"1', "TOML"), ("x.ini", "[a]\nb = 1\n", "[a]", "[a", "an ini file"),
+                                           ("c.yaml", "a:\n  b: 1\n", "  b: 1", "\tb: 1", "YAML")):
+            no = self.refusal(lambda: box.edit_file(self.put(name, text), old, new))
+            self.assertIn(f"would no longer read as {kind}", no.why, name)
+        broken = self.put("old.json", '{"limit": 5\n')                   # it was already broken: the edit can't be judged
+        self.assertIn("nothing here can check this kind of file", box.edit_file(broken, "5", "6").checked[1])
+        self.assertIn("nothing here can check this kind of file", box.edit_file(self.put("haproxy.cfg", "global\n  maxconn 100\n"), "100", "200").checked[1])
+        self.assertIn("it still reads as JSON", box.edit_file(self.put("ok.json", '{"limit": 5}\n'), "5", "6").checked[1])
+
+    def test_an_edit_that_does_not_fit_goes_back_to_the_model_not_to_the_person(self):
+        path, box = self.put("compose.yaml", COMPOSE + COMPOSE.replace("web:", "api:")), self.box()
+        for old, new, why in (("    mem_limit: 512m", "x", "is in /apps/web/compose.yaml 2 times: quote more lines around it"),
+                              ("mem_limit: 9g", "x", "old_text is not in /apps/web/compose.yaml"), ("  ", "x", "old_text is empty"),
+                              ("web:", "web:", "are the same"), ("x" * 9000, "y", "8000 characters at most")):
+            with self.assertRaises(tools.BadInput) as e:
+                box.edit_file(path, old, new)
+            self.assertNotIsInstance(e.exception, tools.Refused, old[:20])
+            self.assertIn(why, str(e.exception))
+        with self.assertRaises(tools.BadInput) as e:
+            box.edit_file(path, "PASSWORD: ***", "PASSWORD: new")
+        self.assertIn("shown as *** can't be matched", str(e.exception))   # the model never saw the real value
+        big = self.put("many.conf", "".join(f"line {n}\n" for n in range(60)))
+        no = self.refusal(lambda: box.edit_file(big, "".join(f"line {n}\n" for n in range(25)), "".join(f"row {n}\n" for n in range(25))))
+        self.assertIn("it changes 50 lines, more than the 40 that can be read on one screen", no.why)
+
+    def test_nothing_is_written_if_the_file_changed_after_it_was_shown(self):
+        path = self.put("compose.yaml", COMPOSE)
+        change = self.box().edit_file(path, "512m", "1g")
+        with open(self.root + path, "a") as f:
+            f.write("# changed by someone meanwhile\n")
+        outcome, detail, _ = self.carry(change)
+        self.assertEqual(outcome, "not run")
+        self.assertIn("it changed after it was proposed (sha was", detail)
+        self.assertNotIn("1g", self.text(path))
+        change = self.box().edit_file(path, "512m", "1g")
+        with open(self.root + path, "w") as f:
+            f.write(COMPOSE.replace("512m", "768m"))                     # the very lines are gone
+        self.assertEqual(self.carry(change)[0], "not run")
+        self.assertEqual(remedy.records(self.s), [])
+
+    def test_the_write_itself_checks_once_more(self):
+        """Between the last look and the write there is a moment: the write reads the file again and stops if it moved."""
+        path = self.put("compose.yaml", COMPOSE)
+        change = self.box().edit_file(path, "512m", "1g")
+        with open(self.root + path, "a") as f:
+            f.write("# changed in that moment\n")
+        done = change.do()
+        self.assertFalse(done.ok)
+        self.assertIn("changed just before it was written, so nothing was written", done.text)
+        self.assertEqual(self.text(path), COMPOSE + "# changed in that moment\n")
+        self.assertFalse(os.path.exists(os.path.join(self.s.log_dir, "fixes", "backups")))
+
+    def test_it_says_which_containers_read_the_file(self):
+        mounted = {**box_of("web-1"), "Mounts": [{"Type": "bind", "Source": "/apps/web"}]}
+        started = {**box_of("web-2"), "Mounts": [{"Type": "bind", "Source": "/"}],
+                   "Config": {"Labels": {"com.docker.compose.project.config_files": "/apps/web/compose.yaml"}}}
+        other = {**box_of("db"), "Mounts": [{"Type": "bind", "Source": "/apps/db"}, {"Type": "volume", "Source": "/apps/web"}]}
+        tracer = {**box_of("troubleshooter"), "Mounts": [{"Type": "bind", "Source": "/", "Destination": "/host"},
+                                                         {"Type": "bind", "Source": "/apps", "Destination": self.root + "/apps"}]}
+        self.s = replace(self.s, edit_root=self.root)
+        self.world.containers.update({"web-1": mounted, "web-2": started, "db": other, "troubleshooter": tracer})
+        effect = self.box().edit_file(self.put("compose.yaml", COMPOSE), "512m", "1g").effect
+        self.assertIn("Used by: web-1, web-2.", effect)
+        self.assertIn("read again at the next docker compose up -d, which is yours to run", effect)
+        effect = self.box().edit_file(self.put("app.conf", "limit 5\n"), "limit 5", "limit 9").effect
+        self.assertIn("Used by: web-1.", effect)
+        self.assertIn("restarting one is a separate fix", effect)
+        self.assertNotIn("db", effect)
+        self.assertNotIn("troubleshooter", effect)                       # its own read-write mount is not a use of the file
+
+    def test_the_tool_is_there_only_where_a_folder_may_be_edited(self):
+        self.assertIn("edit_file", self.box().tools)
+        self.assertNotIn("edit_file", self.box(edit_dirs=()).tools)
+        self.assertNotIn("edit_file", self.box(allow_changes=False).tools)
+        self.assertNotIn("host", self.box().tools["edit_file"].params)
+        patch, hub = on("host-01", hub_host="host-01", agent_hosts=("host-02",))
+        with patch:
+            box = tools.Toolbox(hub, clusters={})
+        self.assertEqual(box.tools["edit_file"].params["host"].enum, ("host-01", "host-02"))   # the other host may allow it
+        sess = engine.Session(replace(self.s, llm_url="http://x", llm_model="m"), UI())
+        self.assertIn("prepare it with that tool", sess.messages[0]["content"])
+        self.assertNotIn("You can't edit code", sess.messages[0]["content"])
+        sess = engine.Session(replace(self.s, llm_url="http://x", llm_model="m", edit_dirs=()), UI())
+        self.assertIn("You can't edit code", sess.messages[0]["content"])
+        with mock.patch.dict(os.environ, {"EDIT_DIRS": "apps, /apps2/ ,", "EDIT_CODE": "on"}):
+            self.assertEqual((config.load().edit_dirs, config.load().edit_code), (("/apps", "/apps2"), True))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EDIT_DIRS", None), os.environ.pop("EDIT_CODE", None)
+            self.assertEqual((config.load().edit_dirs, config.load().edit_code), ((), False))   # the default: nothing is edited
+
+    def test_what_the_record_keeps_is_masked(self):
+        path = self.put("app.conf", "api_token = abcdef1234567890\nlimit = 5\n")
+        self.carry(self.box().edit_file(path, "api_token = abcdef1234567890\nlimit = 5", "api_token = abcdef1234567890\nlimit = 9"))
+        with open(os.path.join(remedy.folder(self.s), config.here() + ".jsonl")) as f:
+            kept = f.read()
+        self.assertNotIn("abcdef1234567890", kept)
+        self.assertIn("limit = 9", kept)
+        self.assertIn("abcdef1234567890", self.text(path))               # the file itself is as it should be
+
+    def test_a_chat_asks_with_the_diff_and_a_no_writes_nothing(self):
+        path = self.put("compose.yaml", COMPOSE)
+        s = replace(self.s, llm_url="http://x", llm_model="m")
+        for answer, want in ((False, COMPOSE), (True, COMPOSE.replace("512m", "1g"))):
+            ui = UI(answer)
+            it = iter([call("edit_file", path=path, old_text="512m", new_text="1g", reason="it is killed for memory at 512m"),
+                       call("edit_file", path=path, old_text="no such line", new_text="x", reason="r"),
+                       {"role": "assistant", "content": "finished"}])
+            sess = engine.Session(s, ui, toolbox=tools.Toolbox(s, clusters={}))
+            with mock.patch.object(llm, "chat", lambda *a, **k: (next(it), "stop")):
+                sess.ask("raise the memory limit")
+            self.assertEqual(self.text(path), want)
+            self.assertEqual(len(ui.asked), 1)                           # the edit that did not fit never reached the person
+            self.assertIn("+    mem_limit: 1g", ui.changes[0].diff)
+            told = [m["content"] for m in sess.messages if m["role"] == "tool"]
+            self.assertIn("old_text is not in", told[1])
+            with open(self.root + path, "w") as f:
+                f.write(COMPOSE)
+
+    def test_the_terminal_shows_the_diff_before_the_word(self):
+        change = self.box().edit_file(self.put("compose.yaml", COMPOSE), "512m", "1g")
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(cli.sys.stdin, "isatty", lambda: True), mock.patch("builtins.input", lambda prompt: "no"):
+            self.assertFalse(cli.Terminal().approve(change.title, "it is killed for memory", remedy.command(change), change))
+        text = out.getvalue()
+        for part in ("Action:  Edit /apps/web/compose.yaml: 1 line out, 1 line in", "Undo:    the copy saved first is put back", "Diff:",
+                     "  -    mem_limit: 512m", "  +    mem_limit: 1g", "Writes:  no command: Tracer writes the file itself"):
+            self.assertIn(part, text)
+        self.assertNotIn("Command:", text)
+        self.assertLess(text.index("Diff:"), text.index("Writes:"))
+
+    def test_on_the_page_it_is_prepared_with_its_diff_and_written_on_the_word(self):
+        path = self.put("compose.yaml", COMPOSE)
+        s = replace(self.s, llm_url="http://x", llm_model="m", web_users=f"pat:{account()}", web_approvers=("pat",), hub_host=config.here())
+        with mock.patch.object(web.AutoTrace, "_work", lambda self: None):
+            site = web.Site(s, self.logged.append)
+        replies = iter([call("edit_file", path=path, old_text="512m", new_text="1g", reason="killed at 512m"),
+                        {"role": "assistant", "content": "Fix: prepared."}, {"role": "assistant", "content": "Restart web-1 for it to take effect."}])
+        with mock.patch.object(llm, "chat", lambda *a, **k: (next(replies), "stop")):
+            chat = site.chat("pat")
+            chat.ask("raise the limit", "")
+            card = [e for e in chat.events if e["t"] == "fix"][0]
+            self.assertIn("+    mem_limit: 1g", card["diff"])
+            self.assertEqual(self.text(path), COMPOSE)
+            shown = site.review("pat", chat, {"n": 1})
+            self.assertIn("-    mem_limit: 512m", shown["diff"])
+            self.assertTrue(shown["command"].startswith("no command"))
+            chat.decide("pat", shown["token"], shown["word"])
+            with chat.cond:
+                while chat.busy:
+                    chat.cond.wait(0.5)
+        self.assertEqual(self.text(path), COMPOSE.replace("512m", "1g"))
+        end = [e for e in chat.events if e["t"] == "fixend"][0]
+        self.assertEqual((end["outcome"], end["d"]), ("not watched", "the file is written and nothing was restarted"))
+        self.assertEqual(remedy.records(s)[0]["by"], "pat (page)")
+        self.assertTrue(site.fixes("pat")["fixes"][0]["can_undo"])
+        for part in ("function diffBox(rows)", ".diff .din{", ".diff .dout{", '"Writes" : "Command"'):
+            self.assertIn(part, webpage.JS + webpage.CSS)
+
+    def test_on_another_host_that_host_checks_writes_and_puts_back(self):
+        path = self.put("compose.yaml", COMPOSE)
+        wire = Wire(self, self.world, host_root=self.root, edit_root=self.root, edit_dirs=("/apps",))
+        change = wire.fix("edit_file", path=path, old_text="512m", new_text="1g")
+        self.assertEqual(change.title, "On host host-02: Edit /apps/web/compose.yaml: 1 line out, 1 line in")
+        self.assertIn("+    mem_limit: 1g", change.diff)
+        self.assertEqual(self.text(path), COMPOSE)
+        self.assertEqual(wire.sent[0][0], "_fix_look")
+        self.assertEqual(set(wire.sent[0][1]["args"]), {"path", "old_text", "new_text"})   # the lines, never a command
+        outcome, detail, _ = remedy.carry_out(wire.hub_s, change, "pat", "r", self.said.append, self.logged.append, sleep=lambda n: None)
+        self.assertEqual((outcome, self.text(path)), ("not watched", COMPOSE.replace("512m", "1g")))
+        record = remedy.to_undo(wire.hub_s)
+        self.assertEqual((record["host"], record["via"], record["kind"]), ("host-02", "host-01", "edit_file"))
+        back = wire.box.undo_for(record)
+        self.assertEqual(back.title, "On host host-02: Put /apps/web/compose.yaml back as it was before the edit")
+        remedy.carry_out(wire.hub_s, back, "pat", "r", self.said.append, self.logged.append, sleep=lambda n: None, puts_back=record["id"])
+        self.assertEqual(self.text(path), COMPOSE)
+        quiet = Wire(self, self.world, host_root=self.root, edit_root=self.root)   # that host names no folder
+        with self.assertRaises(tools.Refused) as e:
+            quiet.fix("edit_file", path=path, old_text="512m", new_text="1g")
+        self.assertIn("no folder on host-02 may be edited", e.exception.why)
+
+    def test_the_write_never_follows_a_link_and_never_makes_a_file(self):
+        from troubleshooter.run import write_as
+        target = self.put("real.conf", "a\n")
+        os.symlink(self.root + target, self.root + "/apps/web/link.conf")
+        me = os.stat(self.root + target)
+        self.assertFalse(write_as(self.root + "/apps/web/link.conf", b"b\n", me.st_uid, me.st_gid).ok)
+        self.assertFalse(write_as(self.root + "/apps/web/new.conf", b"b\n", me.st_uid, me.st_gid).ok)
+        self.assertFalse(os.path.exists(self.root + "/apps/web/new.conf"))
+        self.assertEqual(self.text(target), "a\n")
+        self.assertTrue(write_as(self.root + target, b"b\n", me.st_uid, me.st_gid).ok)
+        self.assertEqual(self.text(target), "b\n")
+
+
+def stat_mode(st):
+    return st.st_mode & 0o777
 
 
 if __name__ == "__main__":

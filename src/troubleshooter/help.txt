@@ -2,7 +2,7 @@ TRACER
 
 Chat with an AI model that inspects Docker, Swarm, Kubernetes, this
 host and your app source code. It looks freely, and changes something
-only after you type yes. It never runs shell commands.
+only after you type the word it shows. It never runs shell commands.
 
 START
 
@@ -35,6 +35,8 @@ IN THE CHAT
   /case                    save this problem and its fix for later
   /traces                  the traces Tracer started by itself
   /traces N                open trace N here: read, ask more, fix
+  /fixes                   the fixes made, by whom, how each ended
+  /undo                    put back the last fix made from this host
   /tools                   list every tool
   /new                     forget this conversation
   /help                    short list of these
@@ -90,18 +92,249 @@ Applications and code
 
 APPROVING A FIX
 
-For a change, it stops and shows:
+The model never writes a command that runs. It picks one of the
+fixes below and names the thing; Tracer builds the command, looks at the
+thing first, then stops and shows:
 
-  == Approval needed ==
+  == Fix proposed ==
   Action:  Restart container web-1
-  Why:     ...
+  Why:     exited (137) at 14:02, not started since
+  Checked: it exists and is exited with exit code 137,
+           killed for memory
+  Effect:  starts it again; nothing else is touched
+  Undo:    docker stop web-1  (back to stopped, as it is now)
   Command: docker restart web-1
-  Type yes to run it, anything else to skip:
+  Type cedar to run it, anything else to skip:
 
-Only yes runs it. Check the cluster name on Kubernetes fixes.
+Only the word shown runs it, and it is a different word each time,
+so a "yes" typed out of habit runs nothing. Check the cluster name
+on Kubernetes fixes.
 Fixes it can make: restart, start and stop a container; restart and
 scale a Swarm service; delete a pod; restart and scale a Kubernetes
-workload.
+workload; roll a deployment back to the version before; uncordon a
+node (see ROLLING BACK and UNCORDONING A NODE); and, where you allow
+it, change lines in a file (see EDITING A FILE).
+
+  Checked   what Tracer saw when it looked, just now
+  Effect    what the fix does and what is down meanwhile
+  Undo      how it is put back; "none" when it can't be, e.g. a
+            restart of something that was running
+
+BEFORE IT ASKS
+
+A fix that fails a check is not offered. You see why:
+
+  == Fix not offered ==
+  Action:  Delete pod api-7d9f-x2k4
+  Refused: it is the only ready pod of deployment shop/api
+  Instead: a rolling restart of deployment api
+
+It refuses when:
+  - the thing is not there, or can't be read
+  - the change would do nothing (start what runs, scale to the
+    same number)
+  - a pod has no controller: nothing would make a new one
+  - a pod is the only ready one of its deployment
+  - a rollout or a Swarm update is already under way
+  - an autoscaler would undo a scale made by hand
+  - the cluster itself would refuse it: asked with a server-side
+    dry run, which changes nothing
+  - the container is a Swarm task: Swarm replaces those
+
+When nothing safer exists, e.g. restarting the only container, it
+does not refuse: Effect says what is down, and you decide.
+
+AFTER YOU TYPE THE WORD
+
+  1. It looks once more. If the thing changed while the prompt was
+     open (someone started it, the pod was replaced), nothing runs.
+  2. One change at a time on a host or cluster. A second fix waits
+     until the first is no longer watched.
+  3. The fix is written down before it runs: who, what, why. If the
+     record can't be written, nothing runs.
+  4. It runs, then Tracer watches for fix-watch-minutes (5):
+
+       Done. Watching for 5 min; Ctrl-C stops the watch, ...
+       14:08:01 web-1 is running, not restarted since
+       watching... 212s
+       Fixed: web-1 is running, not restarted since
+
+     Ctrl-C stops the watch, not the fix.
+
+How a watch ends:
+  Fixed                  still fine at the end, nothing new wrong
+  Not fixed              bad at two looks in a row; ends early.
+                         It will not run that fix again: the cause
+                         is something else
+  A new problem appeared something else on that host or cluster
+                         went wrong since, and stayed wrong
+  Not settled yet        time is up, e.g. a rollout still going
+  Not confirmed          you stopped the watch
+
+A restart treats a symptom. The answer says whether the cause is
+still there.
+
+/fixes lists the fixes: when, what, who approved, how it ended.
+The record is logs/fixes/<host>.jsonl; with a shared log folder,
+/fixes shows every host's.
+
+/undo puts back the last fix made from this host. It is a fix like
+any other: looked at, shown, run only on its word, watched. It is
+built from what the record says was changed, never from a stored
+command.
+It can put back a start, a stop, a scale, a rollback (back on the
+version it was on) and an uncordon (cordoned again). A restart or a
+deleted pod has nothing to put back.
+
+The same fixes can be approved on the web page (see FIXES ON THE
+PAGE) and, from the hub, made on another host (see SEVERAL HOSTS).
+
+ROLLING BACK
+
+When a deployment broke right after its own rollout, a restart
+brings the same version up again. This fix puts the version before
+back (kubectl rollout undo, to a revision Tracer names):
+
+  == Fix proposed ==
+  Action:  On cluster prod-a: roll back deployment pay/api to
+           revision 4
+  Checked: it exists and runs revision 5, first rolled out 14 min
+           ago. Now: 3 of 3 pods ready; pod api-7d9f-x2k4 is
+           CrashLoopBackOff
+           revision 4 is the version before it and ran for 12 days
+           going back changes: container api image: relay:5 ->
+           relay:4; container api env RELAY_MODE: fast -> (not set)
+           the cluster accepts it (asked with a dry run, ...)
+  Effect:  puts its pods back on revision 4: replaces its 3 pod(s)
+           a few at a time; ... no downtime is expected. Only what
+           is in the pod template goes back ...
+  Undo:    kubectl rollout undo deployments/api --to-revision=5 ...
+
+  - "going back changes" lists what differs, images first. A value
+    that looks like a secret shows as ***.
+  - Only the pod template goes back: the image, the command and the
+    settings written in it. ConfigMaps, secrets and stored data stay
+    as they are now. If the new version changed a database, the old
+    one may not read it: that is yours to judge.
+  - A version that was only restarted is passed over: it goes to
+    the newest one that really differs.
+  - NOTE lines say when Helm, Argo CD, Flux or a package install
+    (kapp) decides the version: the rollback then holds only until
+    that tool looks again, and what lasts is changed there.
+  - Afterwards it watches the pods of the version it went back to.
+
+It refuses when no earlier version is kept, when rollouts are
+paused, and when something else makes the deployment (an operator)
+and would put its own version back at once. Deployments only.
+
+UNCORDONING A NODE
+
+A cordoned node (SchedulingDisabled) takes no new pods. When pods
+wait for a node because of one that was left cordoned, this fix
+lets it take pods again (kubectl uncordon):
+
+  Checked: it exists, is ready, and has been cordoned for 3 days,
+           by hand with kubectl
+           2 pod(s) wait for a node now
+  Effect:  new pods may be placed on it again; the 2 waiting now
+           may go there. Pods that run on other nodes are not moved
+  Undo:    kubectl cordon n3
+
+A node is often cordoned on purpose. It refuses when:
+  - it was cordoned less than 10 minutes ago: someone or something
+    is working on it now
+  - the node is not ready, or reports disk, memory or PID pressure
+  - VKS is removing the machine behind it, as in an upgrade or a
+    repair (asked from the Supervisor login, when there is one)
+  - the cluster autoscaler, Karpenter or kured marked it
+A NOTE says when a program cordoned it, not a person with kubectl.
+The watch ends "Not fixed" if the node is cordoned again.
+
+Your own login may do this already. Tracer's own login to a cluster
+(scripts/make-kubeconfig.sh) needs the right to patch nodes: add
+these lines to the rules in k8s/fix.yaml, then run
+kubectl apply -f k8s/fix.yaml on that cluster:
+
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [patch]
+
+Until then the fix is not offered, and it says so.
+
+EDITING A FILE
+
+Off until you name folders in edit-dirs. Then an edit is a fix
+like the others: Tracer looks first, shows the whole edit, and
+writes the file only after the word.
+
+  == Fix proposed ==
+  Action:  Edit /apps/web/compose.yaml: 1 line out, 1 line in
+  Why:     web is killed at its 512m limit
+  Checked: it exists, belongs to pat, and the lines to replace
+           are in it exactly once
+  Effect:  changes this file only. Nothing is restarted. Used
+           by: web-1. A compose file is read again at the next
+           docker compose up -d, which is yours to run
+  Undo:    the copy saved first is put back
+  Diff:
+    -    mem_limit: 512m
+    +    mem_limit: 1g
+  Writes:  no command: Tracer writes the file itself, as pat
+  Type maple to run it, anything else to skip:
+
+What an edit is: lines that are in the file, exactly once, are
+replaced by other lines. Nothing else. It does not make a file,
+remove one, or run anything.
+
+How it is written:
+  - as the user who owns the file, never as root, so the file
+    keeps its owner, also on a shared folder
+  - in place, so a container that mounts that one file sees it
+  - after a copy of the file as it was is saved in
+    logs/fixes/backups/
+
+It refuses when:
+  - the file is outside edit-dirs, or the folder is named there
+    but not mounted read-write (it says which line to add)
+  - it is a secret file (.env, keys), owned by root, inside .git
+    or node_modules, or one of Tracer's own files
+  - it is a program or a script and edit-code is "off"
+  - the edit is more than 40 lines: all of it must fit on one
+    screen, to be read before the word
+  - after the edit the file would no longer read as JSON, TOML,
+    an ini file or Python. YAML can't be fully checked here: only
+    a tab used to indent is caught, so read the diff with care.
+  - the file changed after the edit was shown
+
+A line whose value Tracer masks (***) can't be edited: the model
+never saw the real line.
+
+An edit restarts nothing. The answer says what must be restarted
+or run for it to take effect; a restart is a fix of its own.
+
+/undo (or Undo on the page) puts the saved copy back, unless the
+file was changed again since: then it says so, and where the
+copy is.
+
+The record (logs/fixes/<host>.jsonl) keeps the edit as a diff,
+with secrets masked, so you can carry it to the place the file
+really comes from. Tracer never commits anything.
+
+To switch it on, in Tracer's own compose.yaml (one file, where
+every host runs from the same folder):
+
+  edit-dirs: "/apps/web,/apps2"     the folders
+  edit-code: "on"                   programs too, not only settings
+  cap_add: [..., SETUID, SETGID]    to write as the file's owner
+  volumes:
+    - /apps:/edit/apps              read-write, one line for each
+    - /apps2:/edit/apps2            folder (or a folder above it)
+
+then docker compose up -d on each host that has the files. Name
+only folders that are on every host that runs from this file:
+Docker makes a missing one, empty and root's. On the page, an
+edit shows as a card with its diff; on the hub it can be for a
+file on another host.
 
 COMMANDS IT ASKS YOU TO RUN
 
@@ -207,6 +440,8 @@ REPORT
 In a chat, /report writes up what was found: summary, timeline,
 evidence, cause, fix, still unknown. It is shown and saved in the log
 folder under reports/. A model wrote it: check it before passing it on.
+Like a case, it is named after the problem ("web-1 down on host-02:
+killed for memory"), in the file name and in the page's Library.
 
 CASES
 
@@ -311,8 +546,9 @@ the others are agents that answer the hub about themselves.
   hub      serves the web page, watches Kubernetes once for
            everyone, and can look at the other hosts
   agent    answers the hub on agent-port with its own Docker,
-           host and app files. It looks only: no fixes, no
-           Kubernetes, no shell.
+           host and app files: no Kubernetes, no shell. It makes
+           a fix of its own Docker or Swarm when the hub says a
+           person approved it (see below).
 
 Set up, once:
 
@@ -331,8 +567,43 @@ On the hub, ask about any host:
   Why is relay unhealthy on host-02?
   Which hosts have a container that isn't running?
 
-./ts on an agent host sees only that host. Fixes work only on the
-host you are typing on.
+./ts on an agent host sees only that host.
+
+A FIX ON ANOTHER HOST
+
+On the hub, in ./ts or on the page, a container or Swarm fix can
+be for another host:
+
+  Restart relay on host-02.
+
+  == Fix proposed ==
+  Action:  On host host-02: Restart container relay
+  Checked: it exists and is exited with exit code 1
+  ...
+  Type maple to run it, anything else to skip:
+
+  hub                               host-02 (agent)
+   |  which fix, on which thing  -->  looks, builds the command
+   |  <-- what it saw, the command    itself, changes nothing
+   |  you type the word
+   |  "approved, as shown"       -->  looks again, takes its turn,
+   |                                  writes its record, runs it
+   |  <-- a line for each look        watches for 5 min
+   |  <-- how it ended                writes the ending
+
+The hub sends the name of the fix and the name of the thing, never
+a command. host-02 does everything ./ts there would do, with the
+same checks, and its record says who approved it and through which
+hub. Stopping the watch on the hub stops it there too; the fix
+stays done. If host-02 stops answering while it watches, the hub
+says "Not confirmed" and host-02's own record has the ending.
+
+Kubernetes fixes always go from the hub itself.
+
+This means the shared key (AGENT_KEY) now allows these fixes, not
+only looking. An agent still answers nobody but the hub's address.
+allow-changes "false" on a host makes its agent refuse every fix,
+and protected-names holds there too.
 
 WEB PAGE
 
@@ -343,25 +614,59 @@ The hub serves a page at https://<hub host>:<web-port>.
   ./ts user list
   docker compose up -d     on the hub, after any of these
 
-The page looks only: it never changes anything. Fixes stay in ./ts.
+Everyone with an account may look. Only the accounts named in
+web-approvers may run a fix from the page; with none named, the
+page looks only (see FIXES ON THE PAGE).
 
-  Map            the first page: each host's containers as
-                 squares, and each cluster; select a square for its
-                 logs and changes. Open problems are listed beside it.
+Every page is one panel, laid out like ./ts: a head line that says
+where you are, the lines, and a status line at the bottom that
+says the state now. What a page can do is written /like-this.
+
+  Map            the first page. Each cluster and each host is a
+                 row; a host's containers are squares. Beside
+                 them: the open problems, each with /open-trace
+                 (or /watch-it, or /open-the-fix) and /trace-this.
+                 Select a square for that container's logs and
+                 changes. Select a host's name (or "list them"
+                 under its squares) for all its containers: name,
+                 state, image, those that need a look first, with
+                 find>; select one for its logs, then /back-to-...
+                 returns to the list.
                  On a cluster, select a namespace for its pods by
-                 workload, then a pod for its log (or its previous
-                 run). System namespaces fold away; "+ N system pods"
-                 shows them.
-  Trace          the chat, drawn as a trail: symptom, evidence,
-                 cause, fix. Select a step to see its full output.
-  What changed   one lane per host and cluster: changes, problems
-                 and gaps in recording. Pick some to trace together.
-  Library        cases, runbooks and reports; cases can be edited
-                 and deleted
+                 workload, then a pod for its log (/previous-run
+                 for the run before the last restart). System
+                 namespaces fold away; "+ N system pods" shows
+                 them.
+                 The status line says how many need a look, and
+                 when the last check ran.
+  Trace          the chat, laid out like ./ts: your question, a
+                 line for each step with how long it took, then
+                 the answer. A step still running shows a spinner
+                 and its seconds; between steps a line says the
+                 model is thinking, and for how long. The status
+                 line at the bottom says working, writing the
+                 answer or done, which of the model's turns it is
+                 on (max-steps), and the time used (max-seconds).
+                 Click a step for its full output; a step marked !
+                 was refused or failed, and its output says why.
+                 /fixes, /new, /report and /case are at the top
+                 right.
+  What changed   one lane per host and cluster, with a mark for
+                 each change, problem and gap in recording; under
+                 them the same entries as lines. /1h /6h /24h /7d
+                 set the period; find> narrows it. Select a line
+                 (or its mark) to pick it, [x]; the status line
+                 counts the picks and holds Trace these and Clear.
+                 A line with an arrow opens that auto-trace.
+  Library        /cases, /runbooks and /reports, with find>. The
+                 list is on the left; what you select opens beside
+                 it. For a case, Edit and Delete are in the status
+                 line.
 
-The top bar shows, on every page, how many problems need a look
-(select it for the Map), when the last check ran (orange if checks
-stopped), and a live dot on Trace while traces run.
+The top bar shows, on every page but the Map, how many problems
+need a look (select it for the Map) and when the last check ran
+(orange if checks stopped); on the Map its own status line says
+so. A live dot is on Trace while traces run.
 
 WALL SCREEN: the Wall button, or the address ending in #wall. For
 a TV: big state ("3 need a look" or "All clear"), clock, every
@@ -369,8 +674,69 @@ cluster and host, what needs a look with what auto-trace found,
 and the last hour. Look only; refreshed every 30 s. The menu
 hides; a mouse move shows it, Esc goes back to the Map.
 
-"Trace this" on the Map, and "Trace these" in What changed, open
+/trace-this on the Map, and Trace these in What changed, open
 the Trace with the question written and the host chosen.
+
+FIXES ON THE PAGE
+
+Set web-approvers to the accounts that may run a fix, e.g.
+"pat,sam", then docker compose up -d on the hub. Empty (the
+default): the page looks only, as before.
+
+On the page the model can only PREPARE a fix. Nothing runs because
+it asked:
+
+  1. In a trace, the model calls a fix. Tracer looks at the thing
+     and shows a card in the trace, with nothing changed:
+
+       == Fix prepared ==
+       Action   Restart container web-1
+       Why      exited (137) at 14:02, not started since
+       Checked  it exists and is exited with exit code 137
+       Effect   starts it again; nothing else is touched
+       Undo     docker stop web-1
+       Command  docker restart web-1
+       [Review and run]
+
+     The answer then ends, and says the fix waits for you. You can
+     ask more first.
+  2. Review and run (approvers only): Tracer looks at the thing
+     again, now, and opens a dialog with what it sees and a word:
+
+       Type  cedar  to run it: [        ]   [Run fix] [Not now]
+
+     Run fix works only once the word is typed. The hub checks the
+     word, not the browser. It is a new word each time the dialog
+     opens, good for 5 minutes and for the person who opened it.
+     Three wrong words close it. Not now changes nothing.
+  3. The trace shows it run and watched, as ./ts does:
+
+       fix> Restart container web-1  · approved by pat
+       Done. Watching for 5 min; Stop ends the watch, not the fix.
+       14:08:01 web-1 is running, not restarted since
+       ✓ Fixed: web-1 is running, not restarted since
+
+     The status line says "running the fix", then "watching the
+     fix" with the time. Stop watching ends the watch; the fix
+     stays done.
+  4. The model then says in a few lines what the result means.
+
+A fix that fails a check shows "== Fix not offered ==" with the
+reason. An account that is not an approver sees the card, without
+the button.
+
+/fixes (top right of the Trace) lists the fixes: when, what, who
+approved, how each ended. For an approver, Undo is beside the
+latest fix on each thing when it can be put back; it opens the
+same dialog, with its own word.
+
+Auto-trace: with approvers set, a trace Tracer starts by itself
+may prepare one fix. It is never run by the trace. The Map then
+says "Fix prepared, not run" on the problem, and /open-the-fix
+opens the trace with the card.
+
+Every approval, wrong word and ending is in logs/<date>.log, and
+the fix is in logs/fixes/<host>.jsonl with the account's name.
 
 AUTO-TRACE AND CHANGE LINKS
 
@@ -389,7 +755,9 @@ A restart, a state flip or fewer ready is never a cause: that is
 what the problem looks like.
 
 Then Tracer traces the problem itself, look-only: what changed,
-logs and state, past cases, then Cause: and Fix:. It uses the
+logs and state, past cases, then Cause: and Fix:. On a hub with
+web-approvers set it may also prepare one fix for a person to
+approve on the page; the trace never runs it. It uses the
 learn model when one is set. At most auto-trace-per-hour (default
 10); auto-trace "off" stops it. Problems already open when the
 container starts are not traced.
@@ -400,7 +768,7 @@ most 20 MB a host), so a restart keeps them. Read them:
   ./ts, then /traces       the list, with link and likely cause
   /traces 3                open trace 3 as this chat: ask more,
                            or ask to fix it (fixes ask you first)
-  the page (hub)           Map: Open trace; What changed: the
+  the page (hub)           Map: /open-trace; What changed: the
                            change -> problem line; Wall
 
 ANONYMIZE
@@ -449,8 +817,10 @@ compose.yaml (default /apps and /apps2). To add a folder:
   1. add it to file-roots in compose.yaml
   2. docker compose up -d
 
-It reads code but can't edit or run it. It shows a fix as a diff for
-you to apply. It skips .env, key files, links, .git and node_modules.
+It reads code but can't run it. It shows a fix as a diff for you to
+apply, or, in a folder named in edit-dirs, prepares the edit for
+your word (see EDITING A FILE). It skips .env, key files, links,
+.git and node_modules.
 
 RUNBOOKS
 
@@ -492,6 +862,14 @@ docker compose up -d. Secrets go in .env.
   llm-max-tokens       largest reply
   allow-changes        false = look only, the fix tools disappear
   protected-names      never changed, even if approved
+  fix-watch-minutes    how long a fix is watched afterwards (5);
+                       0 = not watched
+  web-approvers        accounts that may run a fix from the page,
+                       comma list; empty = the page looks only
+  edit-dirs            folders in which an approved edit may change
+                       a file, comma list; empty = no file is edited
+  edit-code            on = programs and scripts too; off = only
+                       settings files (yaml, json, toml, ini, conf)
   file-roots           folders it may read and search
   max-steps            most model rounds for one question
   max-seconds          most time for one question

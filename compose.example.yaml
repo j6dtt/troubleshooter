@@ -46,9 +46,20 @@ x-settings:
   # Containers, pods and namespaces never changed, even
   # if approved. Comma list; a trailing * is a prefix.
   protected-names: &protected-names "troubleshooter,kube-system,kube-public,kube-node-lease,tkg-system,vmware-system-*"
+  # After a fix runs, watch this many minutes to say whether
+  # it helped. 0 = don't watch.
+  fix-watch-minutes: &fix-watch-minutes "5"
   # Host folders it may read and search, including your
   # source code (.env, keys never). Then: docker compose up -d
   file-roots: &file-roots "/apps,/apps2"
+  # Folders in which Tracer may change lines of a file, once an
+  # approver has read the diff and typed the word. Empty: it
+  # edits no file. Each folder also needs a read-write line
+  # under volumes, below. Then: docker compose up -d
+  edit-dirs: &edit-dirs ""
+  # "on": programs and scripts too, not only settings files
+  # (yaml, json, toml, ini, conf, ...).
+  edit-code: &edit-code "off"
 
   # --- Limits ---
   # Most model rounds for one question, and most time;
@@ -88,6 +99,10 @@ x-settings:
   # The model's name in the page's top bar: "on" shows it.
   web-show-model: &web-show-model "off"
   web-port: &web-port "9001"
+  # Accounts that may run a fix from the page, separated by
+  # commas, e.g. "pat,sam". Empty: the page looks only.
+  # A fix still runs only when the word it shows is typed.
+  web-approvers: &web-approvers ""
   # Auto-trace (a hub, or a host alone): a new problem starts its
   # own look-only trace, with the learn model when one is set.
   # Saved in logs/traces/; read on the page or with ./ts /traces.
@@ -139,7 +154,9 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     # SYS_CHROOT: to run the host's own journalctl, read-only.
-    cap_add: [DAC_OVERRIDE, SYS_CHROOT]
+    # SETUID, SETGID: only to write an approved edit as the
+    # file's own owner, never as root. Unused with edit-dirs "".
+    cap_add: [DAC_OVERRIDE, SYS_CHROOT, SETUID, SETGID]
     # label=disable: on SELinux hosts the Docker socket and
     # host folders are otherwise refused. No effect elsewhere.
     security_opt: ["no-new-privileges:true", "label=disable"]
@@ -159,7 +176,10 @@ services:
       LLM_MAX_TOKENS: *llm-max-tokens
       ALLOW_CHANGES: *allow-changes
       PROTECTED_NAMES: *protected-names
+      FIX_WATCH_MINUTES: *fix-watch-minutes
       FILE_ROOTS: *file-roots
+      EDIT_DIRS: *edit-dirs
+      EDIT_CODE: *edit-code
       MAX_STEPS_PER_QUESTION: *max-steps
       MAX_SECONDS_PER_QUESTION: *max-seconds
       LLM_TIMEOUT_SECONDS: *llm-timeout
@@ -177,6 +197,7 @@ services:
       AGENT_PORT: *agent-port
       WEB_PORT: *web-port
       WEB_SHOW_MODEL: *web-show-model
+      WEB_APPROVERS: *web-approvers
       AUTO_TRACE: *auto-trace
       AUTO_TRACE_PER_HOUR: *auto-trace-per-hour
       LINK_MINUTES: *link-minutes
@@ -199,3 +220,5 @@ services:
       - ./runbooks:/runbooks:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - /:/host:ro,rslave
+      # Folders in edit-dirs, read-write, one line each, under /edit:
+      # - /apps:/edit/apps

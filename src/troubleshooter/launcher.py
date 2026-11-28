@@ -322,9 +322,18 @@ class Proxies:
             shutil.rmtree(self.folder, ignore_errors=True)
 
 
+def operator():
+    """Who is at this terminal, for the record of fixes. "" when the name can't be had or looks odd."""
+    try:
+        found = getpass.getuser()
+    except Exception:  # no login name in this environment: the record then says "someone at a terminal"
+        return ""
+    return found if USER.match(found) else ""
+
+
 def exec_args(proxies, *extra):
     return ["docker", "compose", "exec", *extra, "-e", "KUBE_PROXIES=" + proxies.found,
-            "-e", "KUBE_CURRENT=" + proxies.current, "troubleshooter", "ts"]
+            "-e", "KUBE_CURRENT=" + proxies.current, "-e", "TS_OPERATOR=" + operator(), "troubleshooter", "ts"]
 
 
 class Stopped(Exception):

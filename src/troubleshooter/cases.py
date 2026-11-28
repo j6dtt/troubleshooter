@@ -201,17 +201,53 @@ def sent(settings, keys):
 
 
 # ---------- incident reports ----------
-REPORT = re.compile(r"^\d{8}-\d{6}\.md$")
+# A report is named after the problem, as a case is: "20261127-202641-web-1-down-killed-for-memory.md".
+# One written before reports had names is just the time: it is named from the first line of its SUMMARY.
+REPORT = re.compile(r"^\d{8}-\d{6}(-[a-z0-9]+(-[a-z0-9]+)*)?\.md$")
+REPORT_TITLE = re.compile(r"^[#*_\s]*TITLE[*_\s]*:[*_\s]*(.+?)[*_\s]*$", re.I)
+UNNAMED = "Incident report"
+
+
+def _name(text, most=110):
+    text = " ".join(re.sub(r"[*_`#]", "", text).split()).strip(" -:.")
+    return text if len(text) <= most else text[:most].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
+def report_title(text):
+    """What a report is called: its "# name" or TITLE: line, else the first line of its SUMMARY."""
+    rows = [ln.strip() for ln in (text or "").splitlines()]
+    if rows and rows[0].startswith("# ") and _name(rows[0]):
+        return _name(rows[0])
+    for ln in rows[:12]:
+        m = REPORT_TITLE.match(ln)
+        if m and _name(m.group(1)):
+            return _name(m.group(1))
+    for n, ln in enumerate(rows):
+        if re.sub(r"[^A-Za-z]", "", ln).upper() == "SUMMARY":
+            first = next((x for x in rows[n + 1:] if x), "")
+            if _name(first.lstrip("-*• ")):
+                return _name(first.lstrip("-*• "))
+            break
+    return UNNAMED
 
 
 def save_report(settings, text):
-    """Writes an incident report in the log folder. Returns its file name."""
+    """Writes an incident report in the log folder, named after the problem. Returns its file name."""
+    text = strip_control(mask(text)).strip()
+    title = report_title(text)
+    rows = text.splitlines()
+    for n, ln in enumerate(rows[:12]):   # the name goes at the top of the file once, not twice
+        if REPORT_TITLE.match(ln.strip()):
+            rows = rows[:n] + rows[n + 1:]
+            break
+    body = "\n".join(rows).strip()
     now = datetime.datetime.now()
-    name = f"{now:%Y%m%d-%H%M%S}.md"
+    slug = "" if title == UNNAMED else re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].strip("-")
+    name = f"{now:%Y%m%d-%H%M%S}" + (f"-{slug}" if slug else "") + ".md"
     os.makedirs(os.path.join(settings.log_dir, "reports"), exist_ok=True)
     with open(os.path.join(settings.log_dir, "reports", name), "w", encoding="utf-8") as f:
-        f.write(f"Incident report\nHost: {socket.gethostname()}\nMade: {now:%Y-%m-%d %H:%M}, by the model "
-                f"{settings.llm_model} from a troubleshooter chat. Check it before passing it on.\n\n{text}\n")
+        f.write(f"# {title}\nIncident report\nHost: {socket.gethostname()}\nMade: {now:%Y-%m-%d %H:%M}, by the model "
+                f"{settings.llm_model} from a troubleshooter chat. Check it before passing it on.\n\n{body}\n")
     return name
 
 
@@ -220,6 +256,16 @@ def reports(settings):
         return sorted((n for n in os.listdir(os.path.join(settings.log_dir, "reports")) if REPORT.match(n)), reverse=True)
     except OSError:
         return []
+
+
+def report_rows(settings, most=200):
+    """The newest reports for a list: [(file name, what it is called, the host it was made on, its text)]."""
+    found = []
+    for name in reports(settings)[:most]:
+        text = read_report(settings, name) or ""
+        host = next((m.group(1) for m in (re.match(r"Host:\s*(\S+)", ln) for ln in text.splitlines()[:6]) if m), "")
+        found.append((name, report_title(text), host, text))
+    return found
 
 
 def read_report(settings, name):

@@ -17,6 +17,10 @@ rules:
   - apiGroups: [apps]
     resources: [deployments/scale, statefulsets/scale]
     verbs: [get, patch, update]
+  # k8s_uncordon: a cordoned node takes pods again (and its undo).
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
