@@ -30,7 +30,7 @@ import urllib.request
 from . import config
 from .redact import mask, strip_control
 
-NOT_ASKED = {"list_runbooks", "read_runbook", "past_cases"}   # shared by every host: the hub reads them itself
+NOT_ASKED = {"list_runbooks", "read_runbook", "past_cases", "problem_history"}   # shared by every host: the hub reads them itself
 MOST_BODY = 200_000
 POLL = 3                  # seconds between the hub's looks at a fix another host is carrying out
 LOST = 120                # a host silent this long while it watches a fix: the hub stops waiting for it

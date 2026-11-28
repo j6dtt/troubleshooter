@@ -405,7 +405,7 @@ def background(settings):
         from . import autotrace
         health = autotrace.start(settings, log, mapping=kind == "hub")
         jobs.append(("The watch", health.forever))
-        print(f"Watching every {autotrace.HEALTH_EVERY} s. "
+        print(f"Watching every {settings.watch_seconds} s (watch-seconds). "
               + (f"Auto-trace is on (at most {settings.auto_trace_per_hour} an hour), saved in logs/traces/."
                  if settings.auto_trace and settings.llm_url else "Auto-trace is off."), flush=True)
     if kind == "hub":

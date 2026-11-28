@@ -22,7 +22,6 @@ from .redact import mask, strip_control
 from .tools import BadInput, Refused, Toolbox
 
 WAIT = 25                 # seconds a request for events waits for news
-HEALTH_EVERY = 60
 EVENTS_KEPT = 2000
 AUTO = "auto-trace"            # the "user" of the traces Tracer starts by itself; everyone may open them
 AUTO_KEPT = 50
@@ -330,12 +329,12 @@ class Health:
                     self.open[k] = {"text": text, "since": now, "known": known, "lane": where(k)}
                     if not known:
                         added.append(k)
-                        new.append({"time": now, "kind": "new", "text": text, "lane": where(k)})
+                        new.append({"time": now, "kind": "new", "text": text, "lane": where(k), "key": k})
                         self.log(f"The watch found a new problem: {text}")
                 else:
                     self.open[k]["text"] = text
             for k in [k for k in self.open if k not in seen["problems"]]:
-                new.append({"time": now, "kind": "ok", "text": self.open.pop(k)["text"], "lane": where(k)})
+                new.append({"time": now, "kind": "ok", "text": self.open.pop(k)["text"], "lane": where(k), "key": k})
             self.lines, self.hosts, self.checked, self.failed = seen["lines"], found, now, ""
             fresh = [(k, dict(self.open[k])) for k in added]
         if fresh:
@@ -402,11 +401,11 @@ class Health:
     def forever(self):
         while True:
             self.round()
-            time.sleep(HEALTH_EVERY)
+            time.sleep(self.s.watch_seconds)   # after each round, so a slow round is never followed at once by the next
 
     def state(self):
         with self.lock:
-            return {"checked": self.checked, "every": HEALTH_EVERY, "failed": self.failed,
+            return {"checked": self.checked, "every": self.s.watch_seconds, "failed": self.failed,
                     "problems": sorted(({"text": p["text"], "since": p["since"], "known": p["known"], "lane": p["lane"],
                                          "link": p.get("link"), "trace": p.get("trace")}
                                         for p in self.open.values()), key=lambda p: -p["since"]),
@@ -528,7 +527,7 @@ class AutoTrace:
         self.health.mark(k, {"state": "done", "id": chat.id, "cause": cause, "prepared": prepared})
         if prepared:
             self.log(f"The auto-trace prepared a fix for approval on the page, nothing run: {prepared}")
-        self.health.note({"time": int(time.time()), "kind": "traced", "lane": problem["lane"], "id": chat.id,
+        self.health.note({"time": int(time.time()), "kind": "traced", "lane": problem["lane"], "id": chat.id, "key": k,
                           "text": f"{problem['text']}: {('likely ' + cause) if cause else 'no cause found'}"})
         self.log(f"Auto-traced {problem['text']} on {problem['lane']}: "
                  f"{('likely cause: ' + cause) if cause else 'no cause found'}")

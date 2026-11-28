@@ -51,6 +51,15 @@ Whole system
   What needs attention on this host?
   Check every context and tell me what is broken.
 
+Earlier problems
+  What was the last issue?
+  Did the registry have a problem today?
+  What went wrong last night, and what was done about it?
+  (Answered from Tracer's own record: what its watch found, when
+  it cleared, the cause its trace found, the fixes that were run.
+  Docker itself remembers only its last 256 events: on a host
+  with health checks that is a minute or two.)
+
 Containers
   Why is web-1 unhealthy?
   Why did worker-2 restart last night?
@@ -113,7 +122,8 @@ Fixes it can make: restart, start and stop a container; restart and
 scale a Swarm service; delete a pod; restart and scale a Kubernetes
 workload; roll a deployment back to the version before; uncordon a
 node (see ROLLING BACK and UNCORDONING A NODE); and, where you allow
-it, change lines in a file (see EDITING A FILE).
+it, change lines in a file and apply a compose file it edited (see
+EDITING A FILE and APPLYING A COMPOSE FILE).
 
   Checked   what Tracer saw when it looked, just now
   Effect    what the fix does and what is down meanwhile
@@ -273,8 +283,9 @@ writes the file only after the word.
   Checked: it exists, belongs to pat, and the lines to replace
            are in it exactly once
   Effect:  changes this file only. Nothing is restarted. Used
-           by: web-1. A compose file is read again at the next
-           docker compose up -d, which is yours to run
+           by: web-1. A compose file changes nothing until it
+           is applied (docker compose up -d): that is a separate
+           fix, offered after this one
   Undo:    the copy saved first is put back
   Diff:
     -    mem_limit: 512m
@@ -310,7 +321,8 @@ A line whose value Tracer masks (***) can't be edited: the model
 never saw the real line.
 
 An edit restarts nothing. The answer says what must be restarted
-or run for it to take effect; a restart is a fix of its own.
+or run for it to take effect; a restart is a fix of its own, and
+so is applying a compose file (next section).
 
 /undo (or Undo on the page) puts the saved copy back, unless the
 file was changed again since: then it says so, and where the
@@ -335,6 +347,61 @@ only folders that are on every host that runs from this file:
 Docker makes a missing one, empty and root's. On the page, an
 edit shows as a card with its diff; on the hub it can be for a
 file on another host.
+
+APPLYING A COMPOSE FILE
+
+A restart does not apply a compose file: the container keeps the
+image and settings it was made with. After Tracer's own edit of
+a compose file, it can make the container again from the file:
+
+  == Fix proposed ==
+  Action:  Apply /apps/registry/docker-compose.yml to container
+           registry
+  Why:     the file says registry:2 again; the container still
+           runs haproxy:lts
+  Checked: it exists, is restarting, and docker compose started
+           it from /apps/registry/docker-compose.yml
+           only Tracer changed that file since registry was
+           made: its edit approved by pat at 11-28 15:23
+           applying it changes: image: haproxy:lts -> registry:2
+           image registry:2 is on host-01: nothing is pulled or
+           built
+           the host's own docker compose reads the file and
+           accepts the change (dry run)
+  Effect:  removes registry and makes it again from the file: it
+           is down meanwhile. Its volumes and the data in them
+           stay. No other container is touched
+  Undo:    the file is put back as it was when this container
+           was made, and applied again
+  Command: docker compose -p registry -f /apps/registry/
+           docker-compose.yml up -d --no-deps --pull never
+           --no-build registry
+
+Tracer still runs no command the model writes. The model names
+the container; Tracer finds the folder, the file and the service
+from the container itself.
+
+Only Tracer's own edit is applied. It refuses when:
+  - Tracer never edited the file, or someone changed it by hand
+    after Tracer's edit, or before it without applying it. Then
+    it gives you the command to run yourself
+  - the container already runs what the file says
+  - the image is not on the host: it never pulls or builds one
+  - docker compose can't read the file (it says compose's own
+    words: this is the YAML check an edit can't make), or would
+    touch another container
+  - the container was not started by docker compose, or from
+    more than one compose file, or with an env file of its own
+
+How it runs: the host's own docker compose, as the file's owner,
+from a helper container that is removed afterwards. The app's
+folder is in it read-only, at its real path, so ./paths and .env
+mean what they mean when you run compose by hand in that folder.
+It needs docker compose 2.17 or newer on the host.
+
+/undo (or Undo on the page) puts back both in one go: the file
+as it was, then the container made again from it. Not when the
+file was changed again since, or the image from before is gone.
 
 COMMANDS IT ASKS YOU TO RUN
 
@@ -421,7 +488,7 @@ What the page's log (What changed) holds, and how it is kept true:
 
 WATCH
 
-  ./ts watch               check every 60 seconds
+  ./ts watch               check every 20 seconds (watch-seconds)
   ./ts watch --every 300   check every 5 minutes
 
 Checks the host, Docker, Swarm, every context and, on VKS, the
@@ -740,9 +807,11 @@ the fix is in logs/fixes/<host>.jsonl with the account's name.
 
 AUTO-TRACE AND CHANGE LINKS
 
-The container watches by itself, every 60 seconds: a hub for every
-host and cluster, a host that stands alone for itself (an agent
-leaves it to its hub). No ./ts or ssh session has to stay open.
+The container watches by itself, every 20 seconds (watch-seconds):
+a hub for every host and cluster, a host that stands alone for
+itself (an agent leaves it to its hub). No ./ts or ssh session has
+to stay open. The page reads what the watch saw every 10 seconds,
+so a problem shows, or clears, within about half a minute.
 
 When the watch finds a new problem, it writes the state down at
 once and looks for a change just before it on the same host or
@@ -864,6 +933,9 @@ docker compose up -d. Secrets go in .env.
   protected-names      never changed, even if approved
   fix-watch-minutes    how long a fix is watched afterwards (5);
                        0 = not watched
+  watch-seconds        how often the watch looks at every host and
+                       cluster (20; 10 at least). Each look asks
+                       Docker, every cluster and every agent
   web-approvers        accounts that may run a fix from the page,
                        comma list; empty = the page looks only
   edit-dirs            folders in which an approved edit may change

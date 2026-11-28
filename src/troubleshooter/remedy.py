@@ -331,7 +331,7 @@ def carry_out(settings, change, who, reason, say, log, sleep=time.sleep, clock=t
                     **({"via": via} if via else {})):
             why = f"the record in {folder(settings)} can't be written, and a change that is not recorded is not made"
             return "not run", why, f"Not run: {why}."
-        log(f"{who} approved: {change.title}. " + ("Tracer writes the file itself." if change.do else f"Ran: {said}"))
+        log(f"{who} approved: {change.title}. " + (f"Ran: {said}" if change.argv or not change.do else "Tracer writes the file itself."))
         try:
             result = change.do() if change.do else run(change.argv, timeout=90)
         except KeyboardInterrupt:  # stopped while the command itself ran: say so in the record, never leave it open
@@ -344,8 +344,8 @@ def carry_out(settings, change, who, reason, say, log, sleep=time.sleep, clock=t
             log(f"Failed: {change.title}: {result.text[-300:]}")
             return "failed to run", result.text[-300:], (f"Failed. {result.text}\nNothing else was tried. Do not run it "
                                                          "again: find out why it failed, or tell the operator.")
-        say(f"Done. {result.text}." if change.do else
-            "Done." + (f" Watching for {span(seconds)}" + (f"; {stop}." if stop else ".") if change.probe and seconds else ""))
+        say((f"Done. {result.text}." if change.do else "Done.")
+            + (f" Watching for {span(seconds)}" + (f"; {stop}." if stop else ".") if change.probe and seconds else ""))
         outcome, detail = watch(change, around, seconds, say, sleep, clock)
         if outcome == "not watched" and change.after:   # nothing to watch: say what holds now
             detail = change.after
@@ -376,7 +376,8 @@ def _told(change, outcome, detail, seconds, output):
     if outcome == "watch stopped":
         return f"Done. {detail}. The outcome is not confirmed: check it yourself before saying it worked.{back}"
     if change.after:
-        again = (" If something must read the file again, offer that restart as a separate fix, and say what the operator "
-                 "has to run themselves.") if change.do else ""
+        again = (" If something must read the file again, offer that as a separate fix: a restart, or compose_up for a "
+                 "compose file, which makes the container again from it. Where no fix does it, say what the operator has "
+                 "to run themselves.") if change.do else ""
         return f"Done. {output}. {change.after[0].upper()}{change.after[1:]}.{again}{back}"
     return f"Done. {output}\nIt was not watched afterwards: check that it worked.{back}"

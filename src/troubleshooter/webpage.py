@@ -141,7 +141,7 @@ INDEX = r'''<!doctype html>
             <p id="hp-sub" class="muted"></p>
             <div class="ask-line"><label for="hp-find">find&gt;</label><input id="hp-find" type="search" placeholder="name, image or state"></div>
             <div id="hp-list" class="hplist"></div>
-            <p class="muted small">Select a container for its log lines and what changed. The list is read again every 30 s while it is open.</p>
+            <p class="muted small">Select a container for its log lines and what changed. The list is read again every 10 s while it is open.</p>
           </div>
           <div id="space-pane" hidden>
             <div class="pane-head"><h2><span id="sp-name"></span> <span id="sp-count" class="warn"></span></h2><span id="sp-where"></span><span class="grow"></span>
@@ -248,7 +248,7 @@ INDEX = r'''<!doctype html>
           <h2 class="sect">last hour</h2><div id="wall-recent" class="recent"></div>
         </div>
       </div>
-      <div class="term-status"><span>refreshed every 30 s</span><span class="grow"></span><span>Esc or a mouse move shows the menu</span></div>
+      <div class="term-status"><span>refreshed every 10 s</span><span class="grow"></span><span>Esc or a mouse move shows the menu</span></div>
     </div>
   </section>
 
@@ -840,7 +840,7 @@ JS = r'''"use strict";
       openChat();
       refresh();
       clearInterval(timer);
-      timer = setInterval(refresh, 30000);
+      timer = setInterval(refresh, 10000);
     }).catch(function () { showLogin(); });
   }
   function fill(select, values, label) {
@@ -874,7 +874,7 @@ JS = r'''"use strict";
   window.addEventListener("hashchange", function () { var want = location.hash.slice(1); if (me && want && want !== view) show(want); });
   each("nav button", function (b) { b.addEventListener("click", function () { show(b.dataset.view); }); });
 
-  // Every 30 s: health for the map and the badge; the console also wants the changes.
+  // Every 10 s: what the watch last saw, for the map and the badge. The watch itself looks every watch-seconds.
   function refresh() {
     if (!me) return;
     api("GET", "/api/health").then(function (h) {
@@ -1924,7 +1924,8 @@ JS = r'''"use strict";
   $("changes-find").addEventListener("input", function () { if (changes) drawChanges(); });
 
   // ================= Top bar: status on every view =================
-  function late(h) { return !h || !h.checked || Date.now() / 1000 - h.checked > 3 * (h.every || 60); }
+  // Late: no round ended for three intervals, and at least two minutes (a round on many clusters takes a while).
+  function late(h) { return !h || !h.checked || Date.now() / 1000 - h.checked > Math.max(120, 3 * (h.every || 20)); }
   function drawTop(unreachable) {
     var h = health, pill = $("status-pill");
     if (!h) { pill.hidden = true; return; }
@@ -1941,7 +1942,7 @@ JS = r'''"use strict";
       pill.className = "pill good"; pill.appendChild(el("span", "", "●")); pill.appendChild(el("b", "", "All clear"));
       state.className = "st-state ok"; state.querySelector("b").textContent = "all clear";
     }
-    $("map-checked").textContent = h.checked ? "checked " + ago(h.checked) + " ago \u00b7 every " + (h.every || 60) + " s" : "";
+    $("map-checked").textContent = h.checked ? "checked " + ago(h.checked) + " ago \u00b7 every " + (h.every || 20) + " s" : "";
     $("map-checked").className = late(h) ? "warn" : "";
     var ending = (h.clusters || []).filter(endsSoon).sort(function (a, b) { return a.expires - b.expires; });
     $("top-login").hidden = !ending.length;

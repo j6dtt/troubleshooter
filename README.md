@@ -64,6 +64,13 @@ fixes and names the thing; Tracer builds the command and looks first.
   file's owner, never as root, after a copy is saved; `/undo` puts the copy
   back. Settings files only unless `edit-code: "on"`. Never `.env`, keys,
   root's files or Tracer's own. It restarts nothing and never commits.
+- **Applying a compose file:** a restart does not apply one. After Tracer's
+  own edit of a compose file, it can make the container again from it
+  (`docker compose up -d` for that one service), run by the host's own compose
+  as the file's owner. Only Tracer's own edit is applied: a file changed by
+  hand is refused, with the command to run yourself. It says what changes,
+  never pulls or builds an image, and `/undo` puts back the file and the
+  container together.
 - **On the page:** only accounts named in `web-approvers` may run a fix; with
   none, the page looks only. The model can only prepare a fix there: a card
   with what was checked, nothing changed. **Review and run** looks again and
@@ -98,7 +105,13 @@ Log: `logs/<date>.log`, including every approval and refusal.
   proven by the cluster's own made-time, and a list that could not be read is
   unknown, never "gone". What rewrites itself all day (system namespaces'
   settings, kapp's notes) is left out; `./ts --help` has the full rules.
-- **`./ts watch`:** checks health every 60 seconds (`--every N` to change) and
+- **Earlier problems:** asked "what was the last issue?", the model reads
+  Tracer's own record: what the watch found, when it cleared, the cause its
+  trace found and the fixes that were run. (Docker keeps only its last 256
+  events, which health checks fill in minutes.)
+- **The watch** looks every `watch-seconds` (20), and the page reads what it
+  saw every 10 seconds.
+- **`./ts watch`:** checks health every `watch-seconds` (`--every N` to change) and
   prints only what is NEW or OK AGAIN. No model is used. Leave it running to
   always have a history for "what changed".
 - **`/report`:** in a chat, writes up the findings as an incident report and

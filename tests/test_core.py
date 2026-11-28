@@ -279,16 +279,66 @@ class World:
         self.ran, self.asked = [], []           # commands that changed something; every command
         self.after = {}                         # container -> the state a start or restart leaves it in
         self.fail = set()                       # commands (first two words) that fail when run
+        self.root, self.images = "", set()      # where the host's files are; the images it has
+        self.dry_also = []                      # more lines a compose dry run prints
+        self.helpers = []                       # every docker run of a helper, as it was asked
 
-    def __call__(self, argv, timeout=30, parsed=False):
+    def __call__(self, argv, timeout=30, parsed=False, data=None):
         self.asked.append(list(argv))
+        if argv[:2] == ["docker", "run"] and "/docker-compose" in argv:
+            return self.compose(argv, data)
         if argv[0] == "docker":
             return self.docker(argv[1:])
         if argv[0] == "kubectl":
             return self.kubectl(argv[6:])
         return reply(True, "")
 
+    @staticmethod
+    def sum_of(service):
+        return hashlib.sha256(json.dumps(service, sort_keys=True).encode()).hexdigest()
+
+    def compose(self, argv, data):
+        """The host's own docker compose, as a fix asks it from a helper container. A compose file is written as
+        JSON in these tests (which is YAML too), so it can be read here without a YAML reader."""
+        self.helpers.append(list(argv))
+        i = argv.index("-p")
+        project, file, args = argv[i + 1], argv[i + 3], argv[i + 6:]
+        try:
+            if file == "-":
+                doc = json.loads(data.decode())
+            else:
+                with open(self.root + file) as f:
+                    doc = json.loads(f.read())
+            services = doc["services"]
+        except (OSError, ValueError, KeyError, AttributeError):
+            return reply(False, "validating compose file\nyaml: line 3: did not find expected key")
+        if args[:2] == ["config", "--hash"]:
+            return reply(True, f"{args[2]} {self.sum_of(services[args[2]])}") if args[2] in services else reply(False, f"no such service: {args[2]}")
+        if args[:3] == ["config", "--format", "json"]:
+            return reply(True, json.dumps({"name": project, "services": services}))
+        dry = args[0] == "--dry-run"
+        service = args[-1]
+        names = [n for n, c in self.containers.items() if (c["Config"]["Labels"].get("com.docker.compose.project"),
+                                                           c["Config"]["Labels"].get("com.docker.compose.service")) == (project, service)]
+        if dry:
+            if "compose dry" in self.fail:
+                return reply(False, "unknown flag: --dry-run")
+            return reply(True, "\n".join([f" DRY-RUN MODE -  Container {n}  Recreate\n DRY-RUN MODE -  Container abc123_{n}  Starting"
+                                          for n in names] + self.dry_also))
+        self.ran.append(["docker", "compose", *args])
+        if "compose up" in self.fail:
+            return reply(False, "Error response from daemon: Bind for 0.0.0.0:7443 failed: port is already allocated")
+        for n in names:
+            c = self.containers[n]
+            c["Id"] = self.sum_of(services[service])[:12] + "1" * 52
+            c["Config"]["Image"], c["RestartCount"] = services[service].get("image"), 0
+            c["Config"]["Labels"]["com.docker.compose.config-hash"] = self.sum_of(services[service])
+            c["State"] = {"Status": self.after.get(n, "running"), "ExitCode": 0, "OOMKilled": False}
+        return reply(True, "")
+
     def docker(self, a):
+        if a[:2] == ["image", "inspect"]:
+            return reply(True, "sha256:abc") if a[-1] in self.images else reply(False, f"Error response from daemon: No such image: {a[-1]}")
         if a[:3] == ["inspect", "--type", "container"] and len(a) > 4:
             return reply(True, json.dumps([self.containers[n] for n in a[3:] if n in self.containers]))
         if a[:3] == ["inspect", "--type", "container"]:
@@ -417,6 +467,17 @@ def box_of(name, state="running", code=0, oom=False, labels=None, health=None, r
         st["Health"] = {"Status": health}
     return {"Id": (name * 12)[:12] + "0" * 52, "Name": "/" + name, "RestartCount": restarts, "State": st,
             "Config": {"Labels": labels or {}}, "HostConfig": {"RestartPolicy": {"Name": "no"}}}
+
+
+def composed(name, text, folder="/apps/shop", file="compose.yaml", project="shop", state="running", **labels):
+    """A container as docker compose made it from a compose file (written as JSON: see World.compose)."""
+    service = json.loads(text)["services"][name]
+    c = box_of(name, state, labels={"com.docker.compose.project": project, "com.docker.compose.service": name,
+                                    "com.docker.compose.project.working_dir": folder,
+                                    "com.docker.compose.project.config_files": f"{folder}/{file}",
+                                    "com.docker.compose.config-hash": World.sum_of(service), **labels})
+    c["Config"]["Image"] = service.get("image")
+    return c
 
 
 def load(kind, name, want=3, ready=None, ns="shop", new=None, spec=None, generation=1, seen=None):
@@ -4912,7 +4973,7 @@ class FileEdits(unittest.TestCase):
         self.assertTrue(self.said[0].startswith("Done. Wrote /apps/web/compose.yaml as "))
         self.assertIn("is saved in logs/fixes/backups/" + record["args"]["copy"], self.said[0])
         self.assertIn("pat approved: Edit /apps/web/compose.yaml: 1 line out, 1 line in. Tracer writes the file itself.", self.logged)
-        self.assertIn("offer that restart as a separate fix", told)
+        self.assertIn("offer that as a separate fix: a restart, or compose_up for a compose file", told)
 
     def test_it_is_put_back_from_the_saved_copy_unless_it_changed_again(self):
         path = self.put("compose.yaml", COMPOSE)
@@ -5052,7 +5113,7 @@ class FileEdits(unittest.TestCase):
         self.world.containers.update({"web-1": mounted, "web-2": started, "db": other, "troubleshooter": tracer})
         effect = self.box().edit_file(self.put("compose.yaml", COMPOSE), "512m", "1g").effect
         self.assertIn("Used by: web-1, web-2.", effect)
-        self.assertIn("read again at the next docker compose up -d, which is yours to run", effect)
+        self.assertIn("A compose file changes nothing until it is applied (docker compose up -d): that is a separate fix", effect)
         effect = self.box().edit_file(self.put("app.conf", "limit 5\n"), "limit 5", "limit 9").effect
         self.assertIn("Used by: web-1.", effect)
         self.assertIn("restarting one is a separate fix", effect)
@@ -5180,6 +5241,581 @@ class FileEdits(unittest.TestCase):
         self.assertEqual(self.text(target), "a\n")
         self.assertTrue(write_as(self.root + target, b"b\n", me.st_uid, me.st_gid).ok)
         self.assertEqual(self.text(target), "b\n")
+
+
+STACK = json.dumps({"services": {
+    "registry": {"image": "haproxy:lts", "environment": {"REGISTRY_HTTP_ADDR": "0.0.0.0:7443", "DB_PASSWORD": "alpha9"},
+                 "ports": [{"published": "7443", "target": 7443, "protocol": "tcp"}],
+                 "volumes": [{"type": "bind", "source": "/apps/shop/certs", "target": "/certs", "read_only": True}]},
+    "cache": {"image": "redis:7"}}}, indent=1) + "\n"
+WRONG, RIGHT = '"image": "haproxy:lts"', '"image": "registry:2"'
+UP = ["up", "-d", "--no-deps", "--pull", "never", "--no-build", "registry"]
+
+
+class ComposeApply(unittest.TestCase):
+    """A compose file that Tracer edited is applied by a fix of its own: the host's docker compose makes the
+    container again from it. Only Tracer's own edit is ever applied, and the whole of it can be put back."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()                                   # stands for the host's /
+        self.logs = tempfile.mkdtemp()
+        self.s = Settings(host_root=self.root, edit_root=self.root, edit_dirs=("/apps",), file_roots=("/apps",),
+                          log_dir=self.logs, fix_watch_minutes=5, kube_dir="/none")
+        self.plugin = self.root + tools.COMPOSE_PLUGINS[0]
+        os.makedirs(os.path.dirname(self.plugin))
+        with open(self.plugin, "wb") as f:
+            f.write(b"\x7fELF\x02\x01")
+        os.makedirs(self.root + "/apps/shop")
+        self.path = "/apps/shop/compose.yaml"
+        self.write(STACK)
+        self.world = World([composed("registry", STACK, state="restarting"), composed("cache", STACK)])
+        self.world.root, self.world.images = self.root, {"haproxy:lts", "registry:2", "redis:7"}
+        self.addCleanup(self.world.on().close)
+        self.box = tools.Toolbox(self.s, clusters={})
+        self.said, self.logged, self.time = [], [], Ticks()
+
+    def write(self, text):
+        with open(self.root + self.path, "w") as f:
+            f.write(text)
+
+    def text(self):
+        with open(self.root + self.path) as f:
+            return f.read()
+
+    def carry(self, change, **more):
+        return remedy.carry_out(self.s, change, "pat", "the image is wrong", self.said.append, self.logged.append,
+                                sleep=self.time.sleep, clock=self.time.clock, **more)
+
+    def edit(self, old=WRONG, new=RIGHT):
+        self.assertEqual(self.carry(self.box.edit_file(self.path, old, new))[0], "not watched")
+
+    def refusal(self, fn=None):
+        with self.assertRaises(tools.Refused) as e:
+            (fn or (lambda: self.box.compose_up("registry")))()
+        return e.exception
+
+    def image(self, name="registry"):
+        return self.world.containers[name]["Config"]["Image"]
+
+    def record(self, kind):
+        return next(r for r in remedy.records(self.s) if r["kind"] == kind)
+
+    def test_after_its_own_edit_tracer_offers_to_apply_the_file(self):
+        self.edit()
+        change = self.box.compose_up("registry")
+        self.assertEqual((change.title, change.kind, change.name, change.lane),
+                         ("Apply /apps/shop/compose.yaml to container registry", "compose_up", "registry", config.here()))
+        self.assertEqual(change.command, "docker compose -p shop -f /apps/shop/compose.yaml up -d --no-deps --pull never --no-build registry")
+        self.assertIn("is restarting, and docker compose started it from /apps/shop/compose.yaml (service registry)", change.checked[0])
+        self.assertIn("only Tracer changed that file since registry was made: its edit approved by pat at ", change.checked[1])
+        self.assertEqual(change.checked[2], "applying it changes: image: haproxy:lts -> registry:2")
+        self.assertIn("image registry:2 is on", change.checked[3])
+        self.assertIn("nothing is pulled or built", change.checked[3])
+        self.assertIn("accepts the change (dry run). It runs as ", change.checked[4])
+        self.assertIn("removes registry and makes it again from the file: it is down meanwhile (up to 10 s to stop", change.effect)
+        self.assertIn("Its volumes and the data in them stay. No other container is touched", change.effect)
+        self.assertEqual(change.undo, "the file is put back as it was when this container was made, and applied again")
+        self.assertEqual(change.before, {"id": "registryregi", "file": tools.Toolbox._sha(self.text().encode())})
+        self.assertEqual(self.world.ran, [])                             # looking changed nothing
+        self.assertEqual(self.image(), "haproxy:lts")
+        self.assertEqual(remedy.described(change)["command"], change.command)   # the page and the hub read the same
+
+    def test_compose_runs_as_the_files_owner_in_a_helper_that_can_touch_nothing_else(self):
+        self.edit()
+        argv = self.box.compose_up("registry").argv
+        st = os.stat(self.root + self.path)
+        self.assertEqual(argv[:3], ["docker", "run", "--rm"])
+        for flag, value in (("--pull", "never"), ("--network", "none"), ("--cap-drop", "ALL"), ("--entrypoint", "/docker-compose"),
+                            ("--user", f"{st.st_uid}:{st.st_gid}"), ("--label", "troubleshooter.helper=true"), ("-w", "/apps/shop")):
+            self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+        self.assertIn("--read-only", argv)
+        self.assertIn("/apps/shop:/apps/shop:ro", argv)                  # the app's folder, at its real path, read-only
+        self.assertIn(tools.COMPOSE_PLUGINS[0] + ":/docker-compose:ro", argv)   # the host's own compose, not one of Tracer's
+        at = argv.index(self.s.helper_image)
+        self.assertEqual(argv[at + 1:], ["-p", "shop", "-f", self.path, "--project-directory", "/apps/shop", *UP])
+        self.assertNotIn("-i", argv)
+        for asked in self.world.helpers:                                 # every look only read: a sum, the settings, a dry run
+            self.assertIn(asked[asked.index(self.s.helper_image) + 7], ("config", "--dry-run"))
+        piped = [asked for asked in self.world.helpers if "-i" in asked]
+        self.assertTrue(piped)                                           # the file as it was is read from the saved copy
+        self.assertTrue(all(asked[asked.index("-f") + 1] == "-" for asked in piped))
+
+    def test_on_the_word_the_container_is_made_again_and_watched(self):
+        self.edit()
+        change = self.box.compose_up("registry")
+        self.said.clear()
+        outcome, detail, told = self.carry(change)
+        self.assertEqual(self.world.ran, [["docker", "compose", *UP]])
+        self.assertEqual((outcome, detail), ("fixed", "registry is running, not restarted since"))
+        self.assertEqual(self.image(), "registry:2")
+        self.assertEqual(self.world.containers["cache"]["Id"], composed("cache", STACK)["Id"])   # the other service is as it was
+        record = remedy.records(self.s)[0]
+        self.assertEqual((record["kind"], record["name"], record["outcome"], record["command"]),
+                         ("compose_up", "registry", "fixed", change.command))
+        self.assertEqual(sorted(record["args"]), ["after", "base", "container", "file"])
+        self.assertTrue(self.said[0].startswith("Done. Watching for 5 min"))
+        self.assertIn("pat approved: Apply /apps/shop/compose.yaml to container registry. Ran: docker compose -p shop -f", "\n".join(self.logged))
+        self.assertIn("it held for 5 min", told)
+        self.assertIn("registry already runs what /apps/shop/compose.yaml says", self.refusal().why)   # asked again: nothing left
+
+    def test_a_file_tracer_never_edited_is_not_applied(self):
+        self.write(STACK.replace(WRONG, RIGHT))                          # changed by hand
+        no = self.refusal()
+        self.assertIn("Tracer has not edited /apps/shop/compose.yaml", no.why)
+        self.assertIn("never one that was changed by hand", no.why)
+        self.assertEqual(no.instead, f"run it yourself on {config.here()}: cd /apps/shop && docker compose up -d registry")
+        self.assertEqual(self.world.helpers, [])                         # compose was not even asked
+
+    def test_a_change_by_hand_after_the_edit_is_not_applied(self):
+        self.edit()
+        self.write(self.text().replace("7443", "7444"))
+        no = self.refusal()
+        self.assertIn("was changed again after Tracer's edit of it, and not by Tracer", no.why)
+        self.assertIn("docker compose up -d registry", no.instead)
+
+    def test_a_change_by_hand_before_the_edit_is_not_applied_along_with_it(self):
+        self.write(STACK.replace("7443", "7444"))                        # by hand, and never applied
+        self.edit()
+        no = self.refusal()
+        self.assertIn("registry was not made from /apps/shop/compose.yaml as it was before Tracer's edit", no.why)
+        self.assertIn("Tracer could not put it back", no.why)
+        self.assertIn("docker compose up -d registry", no.instead)
+        self.assertEqual(self.world.ran, [])
+
+    def test_several_edits_in_a_row_are_applied_together(self):
+        self.edit()
+        self.edit('"REGISTRY_HTTP_ADDR": "0.0.0.0:7443"', '"REGISTRY_HTTP_ADDR": "0.0.0.0:5000"')
+        change = self.box.compose_up("registry")
+        self.assertIn("only Tracer changed that file since registry was made: 2 changes, the last approved by pat at ", change.checked[1])
+        self.assertEqual(change.checked[2], "applying it changes: image: haproxy:lts -> registry:2; "
+                                            "environment REGISTRY_HTTP_ADDR: 0.0.0.0:7443 -> 0.0.0.0:5000")
+        self.assertEqual(change.args["base"], remedy.records(self.s)[1]["args"]["copy"])   # the file before the first of them
+        self.carry(change)
+        back = self.box.undo_for(self.record("compose_up"))
+        self.carry(back, puts_back=self.record("compose_up")["id"])
+        self.assertEqual(self.text(), STACK)                             # both edits are put back, in one go
+
+    def test_a_change_by_hand_between_two_edits_breaks_the_trail(self):
+        self.edit()
+        self.write(self.text().replace("7443", "7444"))
+        self.edit('"DB_PASSWORD": "alpha9"', '"DB_PASSWORD": "bravo9"')
+        self.assertIn("had been changed by hand already", self.refusal().why)
+
+    def test_what_is_never_applied(self):
+        self.edit()
+        labels = lambda **more: composed("registry", STACK, **{"com.docker.compose." + k.replace("_", ".", 1): v for k, v in more.items()})
+        for container, why in (
+                (box_of("registry"), "was not started by docker compose"),
+                (labels(oneoff="True"), "is a one-off run"),
+                (labels(project_config_files="/apps/shop/compose.yaml,/apps/shop/more.yaml"), "more than one compose file"),
+                (labels(project_working_dir="/apps/shop;x"), "can't be used as its labels name them"),
+                (labels(project_config_files="/srv/elsewhere/compose.yaml"), "can't be used as its labels name them"),
+                (labels(project_config_files="/apps/shop/../shop/compose.yaml"), "can't be used as its labels name them"),
+                (labels(project_environment_file="/apps/shop/prod.env"), "was started with an env file of its own"),
+                (labels(project_config_files="/apps/shop/gone.yaml"), "is not there any more"),
+                (box_of("registry", labels={"com.docker.swarm.service.name": "shop_registry"}), "is a task of Swarm service")):
+            self.world.containers["registry"] = container
+            self.assertIn(why, self.refusal().why)
+        self.assertEqual(self.world.ran, [])
+
+    def test_it_must_be_safe_to_run_before_it_is_offered(self):
+        self.edit()
+        self.world.images.discard("registry:2")
+        no = self.refusal()
+        self.assertIn("image registry:2 is not on", no.why)
+        self.assertIn("Tracer never pulls or builds an image", no.why)
+        self.assertIn("load or pull registry:2", no.instead)
+        self.world.images.add("registry:2")
+        self.world.dry_also = [" DRY-RUN MODE -  Container cache  Recreate"]
+        self.assertIn("it would also touch cache: Tracer makes one container again at a time", self.refusal().why)
+        self.world.dry_also = [" DRY-RUN MODE -  Network shop_backend  Creating", " DRY-RUN MODE -  Volume shop_data  Created"]
+        self.assertIn("It also makes: network shop_backend", self.box.compose_up("registry").effect)   # said, not hidden
+        self.world.fail.add("compose dry")
+        no = self.refusal()
+        self.assertIn("too old to say first what it would do", no.why)
+        self.assertIn("docker compose up -d registry", no.instead)
+        self.world.fail.clear()
+        os.unlink(self.plugin)
+        self.assertIn("docker compose (version 2) was not found", self.refusal().why)
+        self.assertEqual(self.world.ran, [])
+
+    def test_a_file_compose_cannot_read_is_not_applied(self):
+        self.edit(WRONG + ",", RIGHT)                                    # the edit left the file broken
+        no = self.refusal()
+        self.assertIn("docker compose can't read /apps/shop/compose.yaml: yaml: line 3: did not find expected key", no.why)
+        self.assertEqual(no.instead, "correct the file first")
+
+    def test_a_protected_container_is_left_alone(self):
+        self.edit()
+        box = tools.Toolbox(replace(self.s, protected_names=("registry",)), clusters={})
+        with self.assertRaises(tools.BadInput) as e:
+            box.compose_up("registry")
+        self.assertIn("is protected", str(e.exception))
+
+    def test_a_secret_in_the_file_is_never_shown(self):
+        self.edit('"DB_PASSWORD": "alpha9"', '"DB_PASSWORD": "bravo9"')
+        change = self.box.compose_up("registry")
+        self.assertEqual(change.checked[2], "applying it changes: environment DB_PASSWORD: *** -> ***")
+        self.carry(change)
+        back = self.box.undo_for(self.record("compose_up"))
+        for text in (json.dumps(remedy.described(change)), json.dumps(remedy.described(back)["checked"]),
+                     json.dumps(self.record("compose_up")), "\n".join(self.logged)):
+            self.assertNotIn("alpha9", text)
+            self.assertNotIn("bravo9", text)
+
+    def test_a_secret_next_to_the_change_is_masked_in_the_diff(self):
+        old, new = '"REGISTRY_HTTP_ADDR": "0.0.0.0:7443"', '"REGISTRY_HTTP_ADDR": "0.0.0.0:5000"'
+        edit = self.box.edit_file(self.path, old, new)                   # the line under it holds a password
+        self.assertIn('     "DB_PASSWORD": "***"', edit.diff)
+        self.assertTrue(any(row.startswith("+") and "0.0.0.0:5000" in row for row in edit.diff))   # the change itself is whole
+        self.carry(edit)
+        self.carry(self.box.compose_up("registry"))
+        ways_back = [self.box.undo_for(self.record("compose_up")), self.box.restore_file(self.path, *[self.record("edit_file")["args"][k] for k in ("copy", "after")])]
+        for change in (edit, *ways_back):
+            self.assertNotIn("alpha9", "\n".join(change.diff))
+            self.assertIn('     "DB_PASSWORD": "***"', change.diff)
+        self.assertIn("alpha9", self.text())                             # the file itself is written whole
+
+    def test_it_is_put_back_whole_the_file_and_the_container(self):
+        self.edit()
+        self.carry(self.box.compose_up("registry"))
+        edited, record = self.text(), remedy.to_undo(self.s)
+        self.assertEqual(record["kind"], "compose_up")                   # the newest fix is the one /undo offers
+        back = self.box.undo_for(record)
+        self.assertEqual((back.kind, back.title), ("compose_back", "Put container registry back as it was: /apps/shop/compose.yaml "
+                                                                   "goes back, and is applied again"))
+        self.assertIn("is still exactly as it was applied, and registry is the container made from it", back.checked[0])
+        self.assertEqual(back.checked[2], "going back changes: image: registry:2 -> haproxy:lts")
+        self.assertIn("image haproxy:lts is still on", back.checked[3])
+        self.assertTrue(any(row.startswith("-") and "registry:2" in row for row in back.diff))
+        self.assertTrue(any(row.startswith("+") and "haproxy:lts" in row for row in back.diff))
+        self.assertIn("Tracer writes the file itself, as ", back.command)
+        self.assertIn("; then: docker compose -p shop -f /apps/shop/compose.yaml up -d", back.command)
+        self.assertIn("writes /apps/shop/compose.yaml back as it was, then removes registry and makes it again", back.effect)
+        self.assertFalse(back.undo)
+        self.assertEqual((self.text(), self.image()), (edited, "registry:2"))   # looking put nothing back
+        self.said.clear()
+        outcome, detail, _ = self.carry(back, puts_back=record["id"])
+        self.assertEqual((outcome, self.text(), self.image()), ("fixed", STACK, "haproxy:lts"))
+        self.assertTrue(self.said[0].startswith("Done. Wrote /apps/shop/compose.yaml as "))
+        self.assertIn(". Watching for 5 min", self.said[0])
+        self.assertTrue(self.record("compose_up")["undone"])
+        done = self.record("compose_back")
+        self.assertEqual((done["puts_back"], done["outcome"]), (record["id"], "fixed"))
+        with open(os.path.join(self.logs, "fixes", "backups", done["args"]["saved"])) as f:
+            self.assertEqual(f.read(), edited)                           # what was written over is kept too
+        self.assertIn("Ran: Tracer writes the file itself, as ", "\n".join(self.logged))
+        no = self.refusal(lambda: self.box.undo_for(self.record("edit_file")))   # the edit went back with it
+        self.assertIn("is already as it was before that edit", no.why)
+        self.assertIn("registry already runs what", self.refusal().why)
+
+    def test_it_is_not_put_back_once_things_have_moved_on(self):
+        self.edit()
+        self.carry(self.box.compose_up("registry"))
+        record, edited = self.record("compose_up"), self.text()
+        undo = lambda: self.box.undo_for(record)
+        self.world.images.discard("haproxy:lts")
+        self.assertIn("image haproxy:lts is not on", self.refusal(undo).why)   # the image before was cleared away
+        self.world.images.add("haproxy:lts")
+        label = self.world.containers["registry"]["Config"]["Labels"]
+        kept, label["com.docker.compose.config-hash"] = label["com.docker.compose.config-hash"], "f" * 64
+        self.assertIn("registry is no longer the container that fix made", self.refusal(undo).why)
+        label["com.docker.compose.config-hash"] = kept
+        self.write(edited.replace("7443", "7444"))
+        no = self.refusal(undo)
+        self.assertIn("was changed again after it was applied", no.why)
+        self.assertIn("compare it by hand with logs/fixes/backups/" + record["args"]["base"], no.instead)
+        self.write(edited)
+        os.unlink(os.path.join(self.logs, "fixes", "backups", record["args"]["base"]))
+        self.assertIn("as it was before is gone", self.refusal(undo).why)
+        self.assertEqual((self.text(), self.image()), (edited, "registry:2"))
+
+    def test_with_only_the_edit_put_back_the_file_as_it_was_can_be_applied_again(self):
+        self.edit()
+        self.carry(self.box.compose_up("registry"))
+        edit = self.record("edit_file")
+        self.carry(self.box.undo_for(edit), puts_back=edit["id"])        # the file goes back; the container does not
+        self.assertEqual((self.text(), self.image()), (STACK, "registry:2"))
+        change = self.box.compose_up("registry")
+        self.assertEqual(change.checked[2], "applying it changes: image: registry:2 -> haproxy:lts")
+        self.assertEqual(change.args["base"], self.record("restore_file")["args"]["saved"])
+        self.assertEqual(self.carry(change)[0], "fixed")
+        self.assertEqual(self.image(), "haproxy:lts")
+
+    def test_it_is_looked_at_again_just_before_it_runs(self):
+        self.edit()
+        change = self.box.compose_up("registry")
+        edited = self.text()
+        self.write(edited.replace("7443", "7444"))                       # changed by hand while the word was awaited
+        outcome, detail, _ = self.carry(change)
+        self.assertEqual(outcome, "not run")
+        self.assertIn("was changed again after Tracer's edit", detail)
+        self.write(edited)
+        self.world.containers["registry"]["Id"] = "9" * 64                # made again by someone meanwhile
+        outcome, detail, _ = self.carry(change)
+        self.assertEqual(outcome, "not run")
+        self.assertIn("it changed after it was proposed (id was registryregi, now 999999999999)", detail)
+        self.assertEqual(self.world.ran, [])
+
+    def test_an_apply_that_fails_or_does_not_hold_says_so(self):
+        self.edit()
+        self.world.fail.add("compose up")
+        outcome, detail, told = self.carry(self.box.compose_up("registry"))
+        self.assertEqual(outcome, "failed to run")
+        self.assertIn("port is already allocated", detail)
+        self.assertIn("Do not run it again", told)
+        self.world.fail.clear()
+        self.world.after["registry"] = "restarting"
+        outcome, detail, told = self.carry(self.box.compose_up("registry"))
+        self.assertEqual((outcome, detail), ("did not help", "registry is restarting"))
+        self.assertIn("The operator can put it back with /undo", told)
+
+    def test_a_proposal_names_only_the_container(self):
+        self.edit()
+        asked = self.box.compose_up("registry")
+        again = self.box.rebuild("compose_up", {"container": "registry", "file": "/etc/passwd", "base": "../../outside", "after": "0"})
+        self.assertEqual((again.args, again.command), (asked.args, asked.command))   # the rest is found again, never taken
+        with self.assertRaises(tools.BadInput):
+            self.box.rebuild("compose_back", {"container": "registry", "file": self.path, "base": "x", "after": "0"})
+
+    def test_the_tool_is_there_only_where_files_may_be_edited(self):
+        self.assertIn("compose_up", self.box.tools)
+        self.assertTrue(self.box.tools["compose_up"].change)
+        self.assertNotIn("compose_back", self.box.tools)                 # putting back is never the model's to ask for
+        self.assertNotIn("compose_back", tools.FIXES)
+        self.assertIn("compose_up", tools.HOST_FIXES)
+        self.assertNotIn("compose_up", tools.Toolbox(replace(self.s, edit_dirs=()), clusters={}).tools)
+        self.assertNotIn("compose_up", tools.Toolbox(replace(self.s, allow_changes=False), clusters={}).tools)
+        self.assertIn("compose_up", engine.EDIT)
+
+    def test_from_the_hub_the_other_host_applies_its_own_file(self):
+        wire = Wire(self, self.world, logs=self.logs, host_root=self.root, edit_root=self.root, edit_dirs=("/apps",))
+        carry = lambda change, **more: remedy.carry_out(wire.hub_s, change, "pat", "because", self.said.append, self.logged.append,
+                                                        sleep=lambda seconds: None, **more)
+        carry(wire.fix("edit_file", path=self.path, old_text=WRONG, new_text=RIGHT))
+        change = wire.fix("compose_up", container="registry")
+        self.assertEqual((change.title, change.lane, change.kind, change.argv),
+                         ("On host host-02: Apply /apps/shop/compose.yaml to container registry", "host-02", "compose_up", []))
+        self.assertIn("only Tracer changed that file since registry was made", change.checked[1])
+        self.assertEqual(wire.sent[-1], ("_fix_look", {"kind": "compose_up", "args": {"container": "registry"}}))
+        carry(change)
+        self.assertEqual((self.world.ran, self.image()), ([["docker", "compose", *UP]], "registry:2"))
+        record = next(r for r in remedy.records(wire.hub_s) if r["kind"] == "compose_up")
+        self.assertEqual((record["host"], record["via"]), ("host-02", "host-01"))
+        back = wire.box.undo_for(record)                                 # asked of the host that made it, by the fix's id
+        self.assertEqual((back.kind, back.lane), ("compose_back", "host-02"))
+        self.assertEqual(wire.sent[-1], ("_fix_look", {"kind": "undo", "args": {"fix": record["id"]}}))
+        carry(back, puts_back=record["id"])
+        self.assertEqual((self.text(), self.image()), (STACK, "haproxy:lts"))
+
+
+class EarlierProblems(unittest.TestCase):
+    """Asked about an earlier problem, the model reads Tracer's own record: what the watch found and when it
+    cleared, the cause its trace found, and the fixes that were run."""
+
+    def setUp(self):
+        self.s = Settings(log_dir=tempfile.mkdtemp(), kube_dir="/none")
+        self.box = tools.Toolbox(self.s, clusters={})
+        self.here, self.now = self.box.here, int(time.time())
+
+    def events(self, *rows, name=None):
+        with open(os.path.join(self.s.log_dir, name or f"watch-events-{self.here}.jsonl"), "a") as f:
+            f.write("".join(json.dumps(row) + "\n" for row in rows))
+
+    def row(self, ago, kind, text, key="DOCKER|registry", lane=None, **more):
+        return {"time": self.now - ago, "kind": kind, "text": text, "lane": lane or self.here, **({"key": key} if key else {}), **more}
+
+    def trace(self, cid, **found):
+        os.makedirs(os.path.join(self.s.log_dir, "traces", self.here), exist_ok=True)
+        with open(os.path.join(self.s.log_dir, "traces", self.here, f"20261128-151907-{cid}.json"), "w") as f:
+            json.dump({"id": cid, "host": self.here, **found}, f)
+
+    def fix(self, ago, title, outcome="fixed", detail="registry is running, not restarted since", lane=None, **more):
+        os.makedirs(os.path.join(self.s.log_dir, "fixes"), exist_ok=True)
+        fix = f"f{ago}"
+        with open(os.path.join(self.s.log_dir, "fixes", self.here + ".jsonl"), "a") as f:
+            f.write(json.dumps({"id": fix, "event": "approved", "time": self.now - ago, "host": self.here, "lane": lane or self.here,
+                                "title": title, "by": "pat (page)", "kind": "docker_start", "name": "registry", **more}) + "\n")
+            f.write(json.dumps({"id": fix, "event": "ended", "time": self.now - ago + 300, "outcome": outcome, "detail": detail}) + "\n")
+
+    def registry(self):
+        link = {"strength": "linked", "gap": 12, "time": self.now - 3012, "text": "container registry: image registry:2 -> haproxy:lts"}
+        self.events(self.row(3000, "new", "docker: registry: Restarting (1) 11 seconds ago", link=link),
+                    self.row(2970, "traced", "docker: registry: Restarting (1) 11 seconds ago: likely the image was changed", id="Xq7example-Trace1"),
+                    self.row(1500, "ok", "docker: registry: Restarting (1) 43 seconds ago"))
+
+    def test_it_says_what_was_found_how_long_it_lasted_why_and_what_was_done(self):
+        self.registry()
+        self.trace("Xq7example-Trace1", cause="The image was changed from registry:2 to haproxy:lts, which has no config.",
+                   fix="Put image: registry:2 back in /apps/registry/docker-compose.yml, then docker compose up -d.")
+        self.fix(2700, "Edit /apps/registry/docker-compose.yml: 1 line out, 1 line in", "not watched", "the file is written and nothing was restarted")
+        said = self.box.problem_history(None, None)
+        self.assertIn("newest first: 1 since ", said)
+        self.assertIn(f" on {self.here}: docker: registry: Restarting (1) 11 seconds ago\n  lasted 25 min, cleared ", said)
+        self.assertIn("  it started at about the same time as: container registry: image registry:2 -> haproxy:lts", said)
+        self.assertIn("  its trace found: The image was changed from registry:2 to haproxy:lts, which has no config.", said)
+        self.assertIn("  its trace advised: Put image: registry:2 back in /apps/registry/docker-compose.yml", said)
+        self.assertIn(": Edit /apps/registry/docker-compose.yml: 1 line out, 1 line in, approved by pat (page). Done, not watched: "
+                      "the file is written and nothing was restarted", said)
+        self.assertNotIn("Other fixes run", said)                        # that fix is told with its problem, once
+        self.assertIn("cleared " + time.strftime("%H:%M", time.localtime(self.now - 1500))
+                      + ": no fix run from Tracer did that, so something else changed then", said)   # the edit was 20 min before
+        self.fix(1560, "Apply /apps/registry/docker-compose.yml to container registry")
+        self.assertNotIn("no fix run from Tracer did that", self.box.problem_history(None, None))   # a fix a minute before it cleared
+        self.assertIn("This is a record, not what is wrong now: overview shows that", said)
+
+    def test_without_its_trace_file_the_cause_the_watch_noted_is_given(self):
+        self.registry()
+        self.assertIn("  its trace found: likely the image was changed", self.box.problem_history("2h", None))
+
+    def test_lines_written_before_problems_had_a_key_are_paired_by_what_they_name(self):
+        self.events(self.row(900, "new", "docker: web: Exited (137) 19 seconds ago", key=None),
+                    self.row(880, "new", "docker: relay: Exited (1) 5 seconds ago", key=None),
+                    self.row(870, "traced", "docker: web: Exited (137) 19 seconds ago: likely killed for memory", key=None, id="a" * 16),
+                    self.row(600, "ok", "docker: web: Exited (137) 5 minutes ago", key=None))
+        said = self.box.problem_history("1h", None)
+        web = said[said.index("docker: web: Exited"):]
+        self.assertIn("lasted 5 min, cleared ", web)
+        self.assertIn("its trace found: likely killed for memory", web)
+        relay = said[said.index("docker: relay: Exited"):said.index("docker: web: Exited")]
+        self.assertIn("no clearing is on record: the watch was restarted meanwhile, or it is still there", relay)
+        self.assertNotIn("killed for memory", relay)
+
+    def test_only_what_is_asked_for(self):
+        self.registry()
+        self.events(self.row(5000, "new", "docker: web: Exited (1) 9 seconds ago", key="DOCKER|web"),
+                    self.row(4000, "ok", "docker: web: Exited (1) 16 minutes ago", key="DOCKER|web"),
+                    self.row(9 * 86400, "new", "docker: old: Exited (1) 2 seconds ago", key="DOCKER|old"),     # never cleared, long ago
+                    self.row(3 * 86400, "new", "docker: demo: Exited (1) 2 seconds ago", key="DOCKER|demo"),
+                    self.row(3 * 86400 - 60, "ok", "docker: demo: Exited (1) 1 minute ago", key="DOCKER|demo"))
+        self.fix(4500, "Start container registry")                       # run while web was down, for another thing
+        day = self.box.problem_history(None, None)                       # 24 hours unless told otherwise
+        self.assertIn("newest first: 2 since ", day)
+        self.assertNotIn("docker: demo", day)
+        self.assertNotIn("docker: old", day)
+        named = self.box.problem_history("1d", "Registry|nothing")
+        self.assertIn("1 since ", named)
+        self.assertIn("that name registry or nothing", named)
+        self.assertNotIn("docker: web", named)                           # a fix named registry, run meanwhile, does not make web match
+        week = self.box.problem_history("7d", None)
+        self.assertIn("docker: demo", week)
+        self.assertNotIn("docker: old", week)                            # with no clearing on record it counts from its start
+        self.assertLess(week.index("docker: registry"), week.index("docker: web"))   # newest first
+        with self.assertRaises(tools.BadInput):
+            self.box.problem_history("yesterday", None)
+
+    def test_a_fix_that_belongs_to_no_listed_problem_is_still_told(self):
+        self.registry()
+        self.fix(20000, "Restart container cache", lane="host-09")
+        said = self.box.problem_history("1d", None)
+        self.assertIn("Other fixes run in that time:\n", said)
+        self.assertIn(" on host-09: Restart container cache, approved by pat (page). Fixed", said)
+
+    def test_a_long_record_is_cut_to_the_newest_and_says_so(self):
+        for n in range(tools.HISTORY_SHOWN + 3):
+            self.events(self.row(5000 - n * 100, "new", f"docker: job-{n}: Exited (1) 2 seconds ago", key=f"DOCKER|job-{n}"),
+                        self.row(4990 - n * 100, "ok", f"docker: job-{n}: Exited (1) 12 seconds ago", key=f"DOCKER|job-{n}"))
+        said = self.box.problem_history("1d", None)
+        self.assertIn(f"docker: job-{tools.HISTORY_SHOWN + 2}:", said)
+        self.assertNotIn("docker: job-0:", said)
+        self.assertIn("(3 older ones are not listed: narrow it with match or a shorter since.)", said)
+
+    def test_a_line_kept_in_two_files_counts_once_and_a_broken_line_is_passed_over(self):
+        self.registry()
+        with open(os.path.join(self.s.log_dir, f"watch-events-{self.here}.jsonl")) as f:
+            rows = f.read()
+        with open(os.path.join(self.s.log_dir, "watch-events.jsonl"), "w") as f:     # the file's name before each host had its own
+            f.write(rows + '{"time": 17958, "kind": "ne\n')
+        self.assertIn("newest first: 1 since ", self.box.problem_history(None, None))
+
+    def test_where_nothing_was_recorded_it_says_so(self):
+        self.assertIn("Tracer's watch has recorded nothing yet on this host", self.box.problem_history(None, None))
+
+    def test_the_watch_writes_what_the_record_reads(self):
+        with mock.patch.object(web.AutoTrace, "_work", lambda self: None):
+            site = web.Site(replace(self.s, llm_url="http://model", llm_model="m", web_users="alice:x"), lambda line: None)
+        k = "DOCKER|registry"
+        rounds = [{"problems": p, "lines": []} for p in ({}, {k: "docker: registry: Restarting (1) 11 seconds ago"}, {})]
+        with mock.patch.object(watch, "survey", lambda box: rounds.pop(0)), mock.patch.object(web.Health, "_hosts", lambda self: []), \
+                mock.patch.object(web.Health, "_link", lambda self, fresh, now: {}):
+            for _ in range(3):
+                site.health.round()
+        self.assertEqual([(e["kind"], e["key"]) for e in site.health.events], [("new", k), ("ok", k)])
+        said = self.box.problem_history("1h", "registry")
+        self.assertIn("docker: registry: Restarting (1) 11 seconds ago\n  lasted ", said)
+
+    def test_the_hub_reads_the_record_itself_and_the_model_is_told_to_use_it(self):
+        patch, s = on("host-01", hub_host="host-01", agent_hosts=("host-02",), agent_key="k", log_dir=self.s.log_dir, kube_dir="/none")
+        with patch:
+            hub = tools.Toolbox(s, clusters={})
+        self.assertNotIn("host", hub.tools["problem_history"].params)    # one record, shared: no other host is asked for it
+        self.assertIn("problem_history", hosts.NOT_ASKED)
+        self.assertIn("call problem_history first", engine.PROMPT)
+        self.assertIn("Use it first for any question about an earlier problem", hub.tools["problem_history"].desc)
+
+    def events_from_docker(self, rows):
+        return mock.patch.object(tools, "run", lambda argv, timeout=30, parsed=False, data=None: reply(True, "\n".join(rows)))
+
+    def test_docker_events_says_how_far_back_they_really_reach(self):
+        checks = [f"{self.now - 90 + n // 3} container exec_start: /check web" for n in range(tools.DOCKER_EVENTS)]
+        with self.events_from_docker(checks):
+            said = self.box.docker_events("24h")
+        self.assertTrue(said.startswith("NOTE: Docker keeps only its newest 256 events, health checks included. On this host they "
+                                        "reach back only 1 min, to "), said[:160])
+        self.assertIn("For earlier problems use problem_history, and what_changed for what changed.", said)
+        self.assertIn("No start, stop, death or health change among the events Docker still holds.", said)
+        self.assertNotIn("No events in that period", said)               # which would read as: nothing happened in 24 h
+        with self.events_from_docker(checks[:-1] + [f"{self.now - 5} container die web"]):
+            self.assertIn(" container die web", self.box.docker_events("2h"))
+        with self.events_from_docker(checks):                            # asked only for what Docker still holds: no note
+            self.assertEqual(self.box.docker_events("60s"), "No events in that period.")
+        with self.events_from_docker([f"{self.now - 4000} container die web"]):   # a quiet host: its events do reach back
+            self.assertNotIn("NOTE", self.box.docker_events("24h"))
+        with self.events_from_docker([]):
+            self.assertEqual(self.box.docker_events("24h"), "No events in that period.")
+
+
+class WatchInterval(unittest.TestCase):
+    """How often the watch looks is a setting; the page reads what it saw more often than that."""
+
+    def test_it_is_twenty_seconds_unless_set_and_never_under_ten(self):
+        self.assertEqual(Settings().watch_seconds, 20)
+        for given, want in (("45", 45), ("3", 10), ("", 20)):
+            with mock.patch.dict(os.environ, {"WATCH_SECONDS": given}):
+                self.assertEqual(config.load().watch_seconds, want)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WATCH_SECONDS", None)
+            self.assertEqual(config.load().watch_seconds, 20)
+
+    def test_the_watch_rests_that_long_after_each_round_and_tells_the_page(self):
+        s = Settings(log_dir=tempfile.mkdtemp(), kube_dir="/none", watch_seconds=35)
+        health = autotrace.Health(s, lambda line: None, mapping=False)
+        slept = []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            if len(slept) == 2:
+                raise KeyboardInterrupt
+        with mock.patch.object(watch, "survey", lambda box: {"problems": {}, "lines": []}), mock.patch.object(autotrace.time, "sleep", sleep):
+            with self.assertRaises(KeyboardInterrupt):
+                health.forever()
+        self.assertEqual(slept, [35, 35])
+        self.assertEqual(health.state()["every"], 35)
+
+    def test_the_page_reads_it_every_ten_seconds(self):
+        self.assertIn("setInterval(refresh, 10000)", webpage.JS)
+        self.assertIn("Math.max(120, 3 * (h.every || 20))", webpage.JS)   # late only after two minutes without a round
+        self.assertIn("refreshed every 10 s", webpage.INDEX)
+
+    def test_the_terminal_watch_uses_the_same_setting(self):
+        box = mock.Mock(clusters={}, agents={}, here="host-01", s=Settings())
+        box._disks.return_value, box._meminfo.return_value = [], {"MemAvailable": 8000, "MemTotal": 16000}
+        box._docker_summary.return_value, box._swarm_summary.return_value = "DOCKER: 1 of 1 containers running; 0 need a look", "SWARM: not active"
+        for argv, want in (([], "every 25 s"), (["--every", "40"], "every 40 s")):
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(history, "record", lambda b: None):
+                watch.main(Settings(watch_seconds=25), box, argv, lambda line: None, sleep=lambda s: None, rounds=1)
+            self.assertIn(want, out.getvalue())
 
 
 def stat_mode(st):

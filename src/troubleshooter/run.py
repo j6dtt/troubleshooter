@@ -23,13 +23,15 @@ class Result:
     text: str
 
 
-def run(argv, timeout=30, parsed=False):
+def run(argv, timeout=30, parsed=False, data=None):
     """parsed=True: the caller parses the output, so warnings on stderr stay out of it.
     kubectl prints some after its JSON, e.g. when the cluster's version is far from its own.
-    If the program fails, stderr is still returned: that's the error message."""
+    If the program fails, stderr is still returned: that's the error message.
+    data: bytes the program reads as its input; without it, it has no input at all."""
+    feed = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE if parsed else subprocess.STDOUT,
-                           stdin=subprocess.DEVNULL, timeout=timeout)
+                           timeout=timeout, **feed)
     except subprocess.TimeoutExpired:
         return Result(False, f"{argv[0]} gave no answer within {timeout} seconds.")
     except FileNotFoundError:

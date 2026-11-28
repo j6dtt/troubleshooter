@@ -13,7 +13,6 @@ from concurrent.futures import ThreadPoolExecutor
 from . import history, hosts
 from .tools import EXPIRED, read_namespace_line
 
-EVERY = 60       # seconds between rounds; ./ts watch --every N changes it
 SHORTEST = 15
 STILL = 3600     # say "still watching" this often, so a quiet screen is not mistaken for a dead one
 AGE = re.compile(r"\d+|\b(about|less than|an?|seconds?|minutes?|hours?|days?|weeks?|months?|ago|up)\b")
@@ -213,7 +212,7 @@ def main(settings, box, argv, log, sleep=time.sleep, rounds=None):
 
 
 def _watch(settings, box, argv, log, sleep, rounds):
-    every = EVERY
+    every = settings.watch_seconds   # the same as the watch behind the page; --every N changes it for this run
     if argv[:1] == ["--every"] and len(argv) > 1 and argv[1].isdigit():
         every = max(int(argv[1]), SHORTEST)
     elif argv:

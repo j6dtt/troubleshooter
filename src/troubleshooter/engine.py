@@ -26,6 +26,10 @@ How to work:
   turn, not one per turn. Use the since and match arguments to keep output small.
 - Follow the chain to the first failure: what failed, what it depends on, and when it started.
 - When something worked before and now fails, call what_changed early: most faults follow a change.
+- For a question about an earlier problem (what the last issue was, whether something failed before, what
+  happened last night), call problem_history first: Tracer's own record of what its watch found, what each
+  trace concluded and which fixes were run. Docker's own events reach back only minutes on a busy host, and
+  a saved case is only a note someone chose to keep: an empty answer from either does not mean nothing happened.
 - Never guess. Say what you checked, and what you could not check.
 - A cause must be about the thing that has the problem, or you must quote the evidence that ties the two together
   (it uses it, runs on it, or changed just before it). Something else that is wrong nearby is not the cause:
@@ -144,7 +148,10 @@ EDIT = ("""When the fix is a change to a file and you have the edit_file tool, p
   edit that fixes the cause, with old_text copied exactly from what read_file showed. The operator sees the diff
   and decides. It may be refused (the folder is not one that is edited, the file is a program and those are
   switched off, the edit is too large): then show the change as a short diff for the operator to apply. An edit
-  restarts nothing: say what must be restarted or run for it to take effect.""")
+  restarts nothing: say what must be restarted or run for it to take effect.
+- A compose file changes nothing until it is applied, and a restart does not apply it. Once your edit of a compose
+  file has been approved and written, offer compose_up for the container it started, if you have that tool. It is
+  refused for a compose file that was changed by hand: then give the operator the command to run.""")
 STUB = "[Older output removed to save space. Run the tool again if it is needed.]"
 PREPARED = "prepared"   # what a UI's approve returns when the fix waits for a person, and nothing has run
 

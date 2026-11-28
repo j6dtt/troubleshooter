@@ -49,6 +49,11 @@ x-settings:
   # After a fix runs, watch this many minutes to say whether
   # it helped. 0 = don't watch.
   fix-watch-minutes: &fix-watch-minutes "5"
+  # Seconds between the watch's looks at every host and cluster
+  # (10 at least). The page reads what it saw every 10 s. Each
+  # look asks Docker, every cluster and every agent: raise it
+  # if that is too much.
+  watch-seconds: &watch-seconds "20"
   # Host folders it may read and search, including your
   # source code (.env, keys never). Then: docker compose up -d
   file-roots: &file-roots "/apps,/apps2"
@@ -177,6 +182,7 @@ services:
       ALLOW_CHANGES: *allow-changes
       PROTECTED_NAMES: *protected-names
       FIX_WATCH_MINUTES: *fix-watch-minutes
+      WATCH_SECONDS: *watch-seconds
       FILE_ROOTS: *file-roots
       EDIT_DIRS: *edit-dirs
       EDIT_CODE: *edit-code

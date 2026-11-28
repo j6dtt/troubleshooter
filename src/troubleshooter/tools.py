@@ -26,17 +26,32 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import anonymize, config, hosts, redact
+import types
+
+from . import anonymize, config, hosts, links, redact, remedy
 from .redact import clean, strip_control
 from .run import Result, run, write_as
 
 EVERY_HOST = {"what_changed"}   # on the hub, with no host named, these look at every host
-HOST_FIXES = ("docker_restart", "docker_start", "docker_stop", "swarm_restart", "swarm_scale", "edit_file")   # what a host changes of its own
+HOST_FIXES = ("docker_restart", "docker_start", "docker_stop", "swarm_restart", "swarm_scale", "edit_file",
+              "compose_up")   # what a host changes of its own
+PUTS_BACK = ("restore_file", "compose_back")   # never a tool: built only from the record of a fix, to put it back
 FIXES = HOST_FIXES + ("k8s_delete_pod", "k8s_restart", "k8s_scale", "k8s_rollback", "k8s_uncordon")
 EDIT_LINES = 40           # most lines an edit may take out and put in, together: the whole of it must fit on one screen
 EDIT_BYTES = 1_000_000    # largest file that is edited
 EDIT_TEXT = 8000          # most characters of the lines to replace, and of the lines that replace them
 # Settings files. Any other text file is a program or a script: edited only with edit-code "on".
+COMPOSE = "com.docker.compose."   # the labels docker compose puts on a container it makes
+# Where a host keeps docker compose: the version 2 plugin, one program that needs nothing else to run.
+COMPOSE_PLUGINS = ("/usr/libexec/docker/cli-plugins/docker-compose", "/usr/local/lib/docker/cli-plugins/docker-compose",
+                   "/usr/lib/docker/cli-plugins/docker-compose", "/usr/local/libexec/docker/cli-plugins/docker-compose",
+                   "/usr/local/bin/docker-compose", "/usr/bin/docker-compose")
+COMPOSE_UP = ("up", "-d", "--no-deps", "--pull", "never", "--no-build")   # one service, and never an image from elsewhere
+HOST_PATH = re.compile(r"^(/[A-Za-z0-9_.\-+@,=]+)+$")   # a folder or file as a compose label names it: plain and absolute
+DRY = re.compile(r"DRY-RUN MODE -\s+(Container|Network|Volume)\s+(\S+)\s+(\w+)")
+HISTORY_SHOWN = 10        # problems listed by problem_history: the newest
+DOCKER_EVENTS = 256       # Docker keeps this many events in memory, and no more
+EDITS_BACK = 5            # Tracer's own edits of one file that are followed back, to find what a container was made from
 SETTINGS_FILES = (".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf", ".properties", ".xml", ".txt", ".md", ".service")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,252}$")
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
@@ -248,6 +263,45 @@ def template_changes(now, then):
     paths = sorted((p for p in set(a) | set(b) if p != RESTARTED_AT and a.get(p, _UNSET) != b.get(p, _UNSET)),
                    key=lambda p: (not p.endswith(".image"), p))
     return [f"{_part(p)}: {_value(p, a.get(p, _UNSET))} -> {_value(p, b.get(p, _UNSET))}" for p in paths], not paths
+
+
+def read_diff(was, now, name, after):
+    """A file's change as a unified diff, to read before approving. The lines that change are shown as they are:
+    they are what is decided on. The lines around them only place the change, so a secret among them is masked."""
+    rows = difflib.unified_diff(was.splitlines(), now.splitlines(), name, after, lineterm="", n=2)
+    return [redact.mask(row) if row[:1] == " " else row for row in rows]
+
+
+def _entry(key, v):
+    """One entry of a list in a compose service, as it is written in a compose file."""
+    if isinstance(v, dict) and key == "ports":
+        return (f"{v['host_ip']}:" if v.get("host_ip") else "") + f"{v.get('published', '')}:{v.get('target', '')}" + (
+            f"/{v['protocol']}" if v.get("protocol") not in (None, "tcp") else "")
+    if isinstance(v, dict) and key == "volumes":
+        return f"{v.get('source', '')}:{v.get('target', '')}" + (":ro" if v.get("read_only") else "")
+    return v if isinstance(v, str) else json.dumps(v, sort_keys=True)
+
+
+def _service_flat(service):
+    """A compose service as {setting: value}: what has names of its own (environment, labels) name by name, a
+    list (ports, volumes, command) as one line."""
+    out = {}
+    for k, v in (service or {}).items():
+        if isinstance(v, dict):
+            out.update({f"{k} {n}": x if isinstance(x, (str, int, float, bool)) else json.dumps(x, sort_keys=True)
+                        for n, x in v.items()})
+        elif isinstance(v, list):
+            out[k] = (" " if k in ("command", "entrypoint") else ", ").join(str(_entry(k, x)) for x in v)
+        elif v is not None:
+            out[k] = v
+    return out
+
+
+def service_changes(then, now):
+    """What applying a compose file changes in one service: a line for each setting that differs, the image first."""
+    a, b = _service_flat(then), _service_flat(now)
+    keys = sorted((k for k in set(a) | set(b) if a.get(k, _UNSET) != b.get(k, _UNSET)), key=lambda k: (k != "image", k))
+    return [f"{k}: {_value(k, a.get(k, _UNSET))} -> {_value(k, b.get(k, _UNSET))}" for k in keys]
 
 
 class BadInput(Exception):
@@ -622,8 +676,8 @@ class Toolbox:
         for t in self._define(ids):
             if (t.needs_kube and not ids) or (t.change and not self.s.allow_changes):
                 continue
-            if t.name == "edit_file" and not (self.s.edit_dirs or self.agents):
-                continue   # no folder may be edited: the tool is not there at all
+            if t.name in ("edit_file", "compose_up") and not (self.s.edit_dirs or self.agents):
+                continue   # no folder may be edited: neither tool is there at all (a compose file is applied only after an edit)
             if t.needs_kube and t.per_cluster:
                 t.params = {"cluster": which, **t.params}
             if self.agents and not (t.needs_kube or t.change or t.name in hosts.NOT_ASKED or t.name in ("k8s_contexts", "k8s_use_context")):
@@ -690,7 +744,7 @@ class Toolbox:
         if got.get("refused"):
             raise Refused(str(got["refused"].get("why") or "it was refused"), str(got["refused"].get("instead") or ""))
         c = got.get("change")
-        if not isinstance(c, dict) or c.get("kind") not in HOST_FIXES + ("restore_file",):
+        if not isinstance(c, dict) or c.get("kind") not in HOST_FIXES + PUTS_BACK:
             raise Refused(f"{host} gave an answer that could not be read")
         text = lambda v: clean(str(v or ""), 600)
         change = Change(f"On host {host}: {text(c.get('title'))}", [], kind=c["kind"], args={**(c.get("args") or {}), "host": host},
@@ -724,6 +778,8 @@ class Toolbox:
                 return self.swarm_scale(str(a["service"]), int(a["replicas"]))
             if kind == "edit_file":
                 return self.edit_file(str(a["path"]), str(a["old_text"]), str(a.get("new_text") or ""))
+            if kind == "compose_up":   # the file and the copy to go back to are found again here, never taken from a proposal
+                return self.compose_up(str(a["container"]))
             if kind == "k8s_delete_pod":
                 return self.k8s_delete_pod(str(a["cluster"]), str(a["pod"]), str(a["namespace"]))
             if kind == "k8s_restart" and a["kind"] in RESTARTABLE:
@@ -1122,9 +1178,21 @@ class Toolbox:
     def docker_events(self, since_):
         r = run(["docker", "events", "--since", since(since_ or "1h"), "--until", "0s", "--format",
                  "{{.Time}} {{.Type}} {{.Action}} {{.Actor.Attributes.name}}"], timeout=20)
+        raw = r.text.splitlines()
         rows = [re.sub(r"^\d+", lambda m: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(m[0]))), ln)
-                for ln in r.text.splitlines() if not re.search(r" exec_(create|start|die)", ln)]
-        return "\n".join(rows[-300:]) or "No events in that period."
+                for ln in raw if not re.search(r" exec_(create|start|die)", ln)]
+        # Docker holds only its newest events. Where health checks run, those fill it within minutes: an empty
+        # answer then says nothing about the hours before.
+        first, asked = re.match(r"\d+", raw[0]) if raw else None, SINCE.match(since(since_ or "1h"))
+        wanted = int(asked[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[asked[2]] if asked else 3600
+        note = ""
+        if first and len(raw) >= DOCKER_EVENTS - 6 and time.time() - int(first[0]) < wanted - 60:
+            note = (f"NOTE: Docker keeps only its newest {DOCKER_EVENTS} events, health checks included. On this host they "
+                    f"reach back only {ago(time.time() - int(first[0]))}, to {time.strftime('%H:%M:%S', time.gmtime(int(first[0])))}: "
+                    "nothing before that can be seen here. For earlier problems use problem_history, and "
+                    "what_changed for what changed.\n")
+        return note + ("\n".join(rows[-300:]) or ("No start, stop, death or health change among the events Docker still holds."
+                                                  if note else "No events in that period."))
 
     def docker_network(self, network):
         if not network:
@@ -1398,6 +1466,112 @@ class Toolbox:
         if not m:
             raise BadInput("since must look like 30m, 2h or 1d.")
         return history.what_changed(self, min(int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]], 7 * 86400))
+
+    def problem_history(self, since_, match):
+        """Tracer's own record of earlier problems, newest first: what the watch found and when it cleared (the
+        watch-events files), the cause each auto-trace found (logs/traces) and the fixes that were run (logs/fixes).
+        The log folder is shared, so every host reads the same record."""
+        m = SINCE.match(since_ or "24h")
+        if not m:
+            raise BadInput("since must look like 2h, 1d or 7d.")
+        now = time.time()
+        start = now - min(int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]], 30 * 86400)
+        rows = {}   # in the order they were written: two lines of the same second stay in that order
+        try:
+            names = sorted(n for n in os.listdir(self.s.log_dir) if n.startswith("watch-events") and n.endswith(".jsonl"))
+        except OSError:
+            names = []
+        for n in names:
+            try:
+                with open(os.path.join(self.s.log_dir, n), encoding="utf-8", errors="replace") as f:
+                    for row in f.read().splitlines():
+                        try:
+                            rows[json.dumps(json.loads(row), sort_keys=True)] = True   # a line in two files counts once
+                        except ValueError:
+                            continue
+            except OSError:
+                continue
+        events = sorted((e for e in map(json.loads, rows) if isinstance(e, dict) and isinstance(e.get("time"), (int, float))
+                         and isinstance(e.get("text"), str)), key=lambda e: e["time"])
+        if not events:
+            return ("Tracer's watch has recorded nothing yet on this host: it runs on the hub, or on a host that stands "
+                    "alone, once its container is up.")
+        thing = lambda e: (e.get("lane") or "?", e.get("key") or e["text"].rsplit(": ", 1)[0])   # older lines carry no key
+        open_, found = {}, []
+        for e in events:
+            k = thing(e)
+            if e.get("kind") == "new":
+                if k in open_:
+                    found.append(open_.pop(k))   # found again with no clearing in between: the watch was restarted
+                open_[k] = {"lane": k[0], "text": e["text"], "start": e["time"], "end": 0, "link": e.get("link"), "trace": "", "cause": ""}
+            elif e.get("kind") == "ok" and k in open_:
+                found.append({**open_.pop(k), "end": e["time"]})
+            elif e.get("kind") == "traced":
+                p = open_.get(k) if e.get("key") else None
+                p = p or next((x for x in [*open_.values(), *found[::-1]] if x["lane"] == k[0] and e["text"].startswith(x["text"] + ": ")
+                               and 0 <= e["time"] - x["start"] < 7200), None)
+                if p:
+                    p["trace"], p["cause"] = str(e.get("id") or ""), e["text"][len(p["text"]) + 2:] if e["text"].startswith(p["text"]) else e["text"]
+        found += open_.values()
+        fixes = [r for r in remedy.records(self.s, most=200) if r.get("time", 0) >= start]
+        words = [w for w in re.split(r"[|\s]+", (match or "").lower()) if w]
+        # One with no clearing on record counts from when it started: the watch may have been restarted since.
+        shown = [p for p in sorted(found, key=lambda p: -p["start"]) if (p["end"] or p["start"]) >= start]
+        for p in shown:   # the fixes run on the same host or cluster while it lasted, and just after
+            p["fixes"] = [r for r in fixes if r.get("lane") == p["lane"]
+                          and p["start"] - 60 <= r.get("time", 0) <= (p["end"] or p["start"] + 3000) + 600]
+        if words:
+            shown = [p for p in shown if any(w in " ".join([p["text"], p["cause"], p["lane"], str((p["link"] or {}).get("text"))]).lower()
+                                             for w in words)]
+        day = lambda t: time.strftime("%m-%d %H:%M", time.localtime(t))
+        out = [f"Tracer's own record of problems its watch found, newest first: {len(shown)} since {day(start)}"
+               + (f" that name {' or '.join(words)}" if words else "") + f". The record reaches back to {day(events[0]['time'])}."]
+        told = set()
+        for p in shown[:HISTORY_SHOWN]:
+            out.append(f"\n{day(p['start'])} on {p['lane']}: {p['text']}")
+            by_fix = any(remedy.RAN(r.get("outcome")) and p["end"] - 900 <= r.get("time", 0) <= p["end"] + 60 for r in p["fixes"])
+            out.append(f"  lasted {ago(max(1, p['end'] - p['start']))}, cleared {day(p['end'])[-5:]}"
+                       + ("" if by_fix else ": no fix run from Tracer did that, so something else changed then (what_changed may show it)")
+                       if p["end"] else
+                       "  no clearing is on record: the watch was restarted meanwhile, or it is still there (overview shows)")
+            if p["link"]:
+                out.append(f"  it started {clean(links.say(p['link']), 300)}")
+            trace = self._trace(p["trace"]) if p["trace"] else {}
+            if p["cause"] or trace.get("cause"):
+                out.append(f"  its trace found: {clean(str(trace.get('cause') or p['cause']), 400)}")
+            if trace.get("fix"):
+                out.append(f"  its trace advised: {clean(str(trace['fix']), 300)}")
+            for r in p["fixes"][::-1]:
+                told.add(r.get("id"))
+                out.append(f"  fix run {day(r.get('time', 0))[-5:]}: {r.get('title', '?')}, approved by {r.get('by', '?')}. "
+                           f"{remedy.ending(r)}" + (f": {r['detail']}" if r.get("detail") else "")
+                           + (f". Put back by {r.get('undone_by') or 'someone'}" if r.get("undone") else ""))
+        if len(shown) > HISTORY_SHOWN:
+            out.append(f"\n({len(shown) - HISTORY_SHOWN} older ones are not listed: narrow it with match or a shorter since.)")
+        others = [r for r in fixes if r.get("id") not in told and not words]
+        if others:
+            out.append("\nOther fixes run in that time:")
+            out += [f"  {day(r.get('time', 0))} on {r.get('lane', '?')}: {r.get('title', '?')}, approved by {r.get('by', '?')}. {remedy.ending(r)}"
+                    for r in others[:10]]
+        out.append("\nThis is a record, not what is wrong now: overview shows that. A saved trace can be opened on the page, "
+                   "under Traces; a case someone saved is in past_cases.")
+        return "\n".join(out)
+
+    def _trace(self, cid):
+        """What a saved auto-trace concluded: {"cause", "fix", "prepared"}; {} when it is not there any more."""
+        if not re.match(r"^[A-Za-z0-9_-]{8,64}$", cid or ""):
+            return {}
+        folder = os.path.join(self.s.log_dir, "traces")
+        try:
+            for host in os.listdir(folder):
+                for n in os.listdir(os.path.join(folder, host)):
+                    if n.endswith(f"-{cid}.json"):
+                        with open(os.path.join(folder, host, n), encoding="utf-8") as f:
+                            found = json.load(f)
+                        return {k: found.get(k) or "" for k in ("cause", "fix", "prepared")}
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {}
 
     # ---------- VMware VKS, seen from the Supervisor ----------
     def _vks_list(self, cid, kind, namespace, *extra):
@@ -1944,7 +2118,12 @@ class Toolbox:
             else:
                 change.effect = "starts it again; nothing else is touched"
                 change.undo = f"docker stop {c}  (back to stopped, as it is now)"
-        want_up, seen = kind != "docker_stop", {}
+        change.probe = self._container_probe(c, kind != "docker_stop")
+        return change
+
+    def _container_probe(self, c, want_up=True):
+        """How a container is doing after a fix: for the watch."""
+        seen = {}
 
         def probe():
             r = run(["docker", "inspect", "--type", "container", c], parsed=True)
@@ -1962,8 +2141,7 @@ class Toolbox:
             if health == "starting":
                 return "wait", f"{c} is running; its health check has not passed yet"
             return "ok", f"{c} is running" + (", health check healthy" if health else "") + ", not restarted since"
-        change.probe = probe
-        return change
+        return probe
 
     def docker_restart(self, container):
         return self._docker_change("docker_restart", container)
@@ -2646,7 +2824,8 @@ class Toolbox:
         compose = bool(re.search(r"(^|/)(docker-)?compose[^/]*\.ya?ml$", inner))
         return (f"changes this file only. Nothing is restarted. Used by: {', '.join(users[:6])}"
                 + (f" and {len(users) - 6} more" if len(users) > 6 else "")
-                + (". A compose file is read again at the next docker compose up -d, which is yours to run" if compose else
+                + (". A compose file changes nothing until it is applied (docker compose up -d): that is a separate fix, "
+                   "offered after this one" if compose else
                    ". They read it when they start: restarting one is a separate fix"))
 
     def edit_file(self, path, old_text, new_text):
@@ -2677,7 +2856,7 @@ class Toolbox:
                             f"indentation.{masked}") if not count else
                            f"old_text is in {inner} {count} times: quote more lines around it, so that it is there once.")
         after = text.replace(old, new, 1)
-        diff = list(difflib.unified_diff(text.splitlines(), after.splitlines(), inner, inner + " (after)", lineterm="", n=2))
+        diff = read_diff(text, after, inner, inner + " (after)")
         out = sum(1 for row in diff[2:] if row.startswith("-"))
         put = sum(1 for row in diff[2:] if row.startswith("+"))
         if not out + put:
@@ -2728,26 +2907,302 @@ class Toolbox:
                 now = f.read()
         except OSError:
             raise Refused(f"the copy of {inner} saved before the edit is gone, or the file can't be read") from None
+        if now == was:
+            raise Refused(f"{inner} is already as it was before that edit: there is nothing to put back")
         if self._sha(now) != after:
             raise Refused(f"{inner} was changed again after that edit: putting the old copy back would lose the newer change",
                           f"compare it by hand with logs/fixes/backups/{copy}")
-        diff = list(difflib.unified_diff(now.decode("utf-8", "replace").splitlines(), was.decode("utf-8", "replace").splitlines(),
-                                         inner, inner + " (as it was)", lineterm="", n=2))
+        diff = read_diff(now.decode("utf-8", "replace"), was.decode("utf-8", "replace"), inner, inner + " (as it was)")
+        saved = self._copy_name(inner)   # where the file as it is now goes: named in the record, to be found again
         return Change(f"Put {inner} back as it was before the edit", [], kind="restore_file",
-                      args={"path": inner, "copy": str(copy), "after": after}, lane=self.here, name=inner,
+                      args={"path": inner, "copy": str(copy), "after": after, "saved": saved}, lane=self.here, name=inner,
                       checked=["it is still exactly as that edit left it", "the copy saved before the edit is there"],
                       effect=self._edit_effect(inner), no_undo="putting a file back is not itself put back: make the edit again if it is wanted",
                       before={"sha": self._sha(now), "size": len(now)}, diff=diff,
                       command=f"no command: Tracer writes the file itself, as {self._owner_name(st.st_uid)}",
                       again=lambda: self.restore_file(inner, copy, after),
-                      do=lambda: self._put_file(inner, write, now, was, st, self._copy_name(inner)),
+                      do=lambda: self._put_file(inner, write, now, was, st, saved),
                       after="the file is as it was before the edit; nothing was restarted")
+
+    # ---------- A compose file that Tracer edited, applied to the container it started ----------
+    @staticmethod
+    def _is_program(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read(4) == b"\x7fELF"
+        except OSError:
+            return False
+
+    @staticmethod
+    def _docker_group():
+        """The group that may use the Docker socket: a helper that is not root needs it."""
+        try:
+            return os.stat("/var/run/docker.sock").st_gid
+        except OSError:
+            return None
+
+    @staticmethod
+    def _last(text):
+        return clean((text.strip().splitlines() or ["it gave no answer"])[-1].strip(), 200)
+
+    @staticmethod
+    def _service_hash(text, service):
+        """The sum docker compose gives a service's settings: it makes a container again when this differs from the
+        one on the container."""
+        return next((row.split()[1] for row in text.splitlines() if len(row.split()) > 1 and row.split()[0] == service), "")
+
+    def _saved(self, copy):
+        """What is in a copy kept under logs/fixes/backups, or None when it is not there."""
+        base = os.path.realpath(os.path.join(self.s.log_dir, "fixes", "backups"))
+        path = os.path.realpath(os.path.join(base, str(copy or "")))
+        if not path.startswith(base + "/"):
+            return None
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _own_edits(self, inner):
+        """Tracer's own writes of a file on this host, newest first. Each: (its record, the file's sum after it,
+        the file's sum before it, the copy kept of the file as it was before it)."""
+        def sum_of(copy):
+            data = self._saved(copy)
+            return "" if data is None else self._sha(data)
+        found = []
+        for r in remedy.records(self.s, most=200):
+            a, was, kind = r.get("args") or {}, r.get("before") or {}, r.get("kind")
+            if r.get("host") != self.here or not remedy.RAN(r.get("outcome")):
+                continue
+            if kind == "edit_file" and a.get("path") == inner:
+                found.append((r, a.get("after"), was.get("sha"), a.get("copy")))
+            elif kind == "restore_file" and a.get("path") == inner:
+                found.append((r, sum_of(a.get("copy")), was.get("sha"), a.get("saved")))
+            elif kind == "compose_back" and a.get("file") == inner:
+                found.append((r, sum_of(a.get("base")), was.get("file"), a.get("saved")))
+        return found
+
+    def _compose_app(self, container):
+        """A container that docker compose started on this host, and how to ask the host's own compose about its
+        file; Refused when it is not one, or compose can't be run for it. Nothing here changes anything.
+
+        Compose runs in a helper container that is removed afterwards, as the file's owner: Tracer's own container
+        has no compose, and it sees the host read-only. The app's folder is there read-only at its real path, so
+        the file's relative paths and its .env mean what they mean when the owner runs compose by hand."""
+        c, d = self._container(container)
+        labels = (d.get("Config") or {}).get("Labels") or {}
+        project, service, folder, file = (str(labels.get(COMPOSE + x) or "") for x in
+                                          ("project", "service", "project.working_dir", "project.config_files"))
+        if not (project and service and folder and file):
+            raise Refused(f"{c} was not started by docker compose, so there is no compose file to apply to it")
+        if str(labels.get(COMPOSE + "oneoff")) == "True":
+            raise Refused(f"{c} is a one-off run (docker compose run), not the container of a service")
+        if "," in file:
+            raise Refused(f"{c} was started from more than one compose file, which Tracer does not put together")
+        if not (HOST_PATH.match(folder) and HOST_PATH.match(file) and file.startswith(folder + "/") and "/../" not in file
+                and NAME.match(project) and NAME.match(service)):
+            raise Refused(f"the folder and file that {c} was started from can't be used as its labels name them")
+        by_hand = f"run it yourself on {self.here}: cd {folder} && docker compose up -d {service}"
+        env = str(labels.get(COMPOSE + "project.environment_file") or "")
+        if env and env != folder + "/.env":
+            raise Refused(f"{c} was started with an env file of its own, which Tracer does not repeat", by_hand)
+        root = self.s.host_root.rstrip("/")
+        real = os.path.realpath(root + file)
+        try:
+            st = os.stat(real)
+        except OSError:
+            raise Refused(f"{file}, which {c} was started from, is not there any more on {self.here}") from None
+        if not real.startswith(root + "/") or not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{file} is not an ordinary file on {self.here}")
+        plugin = next((path for path in COMPOSE_PLUGINS if self._is_program(root + path)), "")
+        if not plugin:
+            raise Refused(f"docker compose (version 2) was not found on {self.here}", by_hand)
+        group = self._docker_group()
+        head = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/tmp",
+                "--cap-drop", "ALL", "--memory", "256m", "--label", "troubleshooter.helper=true",
+                "--user", f"{st.st_uid}:{st.st_gid}", *(["--group-add", str(group)] if group is not None else []),
+                "-e", "HOME=/tmp", "-e", "DOCKER_CONFIG=/tmp/docker", "--entrypoint", "/docker-compose",
+                "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", f"{plugin}:/docker-compose:ro",
+                "-v", f"{folder}:{folder}:ro", "-w", folder]
+
+        def argv(text, *args):   # with text, compose reads that as the file; the folder still gives the paths their meaning
+            return [*head, *(["-i"] if text is not None else []), self.s.helper_image, "-p", project,
+                    "-f", "-" if text is not None else file, "--project-directory", folder, *args]
+
+        def ask(*args, text=None, both=False):   # both: what it says as it works is wanted too, not only its answer
+            return run(argv(text, *args), timeout=60, parsed=not both, data=text)
+        wait = (d.get("Config") or {}).get("StopTimeout") or 10
+        return types.SimpleNamespace(
+            c=c, d=d, project=project, service=service, folder=folder, file=file, inner=real[len(root):], real=real,
+            owner=self._owner_name(st.st_uid), label=str(labels.get(COMPOSE + "config-hash") or ""), by_hand=by_hand,
+            argv=argv, ask=ask, up=(*COMPOSE_UP, service),
+            said=f"docker compose -p {project} -f {file} {' '.join(COMPOSE_UP)} {service}",
+            cost=(f"removes {c} and makes it again from the file: it is down meanwhile (up to {wait} s to stop, then its "
+                  "own start-up time). Its volumes and the data in them stay. No other container is touched"))
+
+    def _compose_service(self, a, text=None):
+        """One service as the host's docker compose reads it from the file (or from `text`), every setting worked out.
+        Its values are never shown as they are: see service_changes."""
+        got = a.ask("config", "--format", "json", text=text)
+        if not got.ok:
+            raise Refused(f"docker compose can't read {a.file if text is None else 'the copy of ' + a.file}: {self._last(got.text)}")
+        try:
+            found = json.loads(got.text)["services"][a.service]
+        except (ValueError, KeyError, TypeError):
+            found = None
+        if not isinstance(found, dict):
+            raise Refused(f"docker compose finds no service {a.service} in {a.file if text is None else 'the copy of ' + a.file}")
+        return found
+
+    def _compose_image(self, a, service):
+        """The image a service runs must be on the host already: Tracer never pulls or builds one."""
+        image = str(service.get("image") or f"{a.project}-{a.service}")
+        if not IMAGE.match(image) or not run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).ok:
+            raise Refused(f"image {image} is not on {self.here}, and Tracer never pulls or builds an image",
+                          f"load or pull {image} on {self.here}, then ask again")
+        return image
+
+    def _compose_dry(self, a, text=None):
+        """Ask docker compose what it would do, without doing it. Returns what it would make besides the container
+        itself; Refused when compose would not run it, or would touch another container."""
+        got = a.ask("--dry-run", *a.up, text=text, both=True)
+        if not got.ok:
+            if "unknown flag" in got.text and "dry-run" in got.text:
+                raise Refused(f"the docker compose on {self.here} is too old to say first what it would do (that needs "
+                              "2.17 or newer), and nothing is applied unseen", a.by_hand)
+            raise Refused(f"docker compose would not apply it: {self._last(got.text)}")
+        others, also = set(), set()
+        for kind, thing, verb in DRY.findall(got.text):
+            if kind == "Container" and thing != a.c and not thing.endswith("_" + a.c):
+                others.add(strip_control(thing)[:80])
+            elif kind != "Container" and verb.lower().startswith(("creat", "recreat", "remov")):
+                also.add(f"{kind.lower()} {strip_control(thing)[:80]}")
+        if others:
+            raise Refused(f"it would also touch {', '.join(sorted(others)[:4])}: Tracer makes one container again at a time",
+                          a.by_hand)
+        return sorted(also)
+
+    def compose_up(self, container):
+        a = self._compose_app(container)
+        c = a.c
+        try:
+            with open(a.real, "rb") as f:
+                now = f.read()
+        except OSError:
+            raise Refused(f"{a.file} can't be read on {self.here}") from None
+        now_sum, edits = self._sha(now), self._own_edits(a.inner)
+        if not edits:
+            raise Refused(f"Tracer has not edited {a.file}: it applies a compose file only after its own edit of it, never "
+                          "one that was changed by hand", a.by_hand)
+        if edits[0][1] != now_sum:
+            raise Refused(f"{a.file} was changed again after Tracer's edit of it, and not by Tracer: a compose file changed "
+                          "by hand is not applied from here", a.by_hand)
+        got = a.ask("config", "--hash", a.service)
+        if not got.ok:
+            raise Refused(f"docker compose can't read {a.file}: {self._last(got.text)}", "correct the file first")
+        if a.label and self._service_hash(got.text, a.service) == a.label:
+            raise Refused(f"{c} already runs what {a.file} says: there is nothing to apply")
+        # The file as it was when this container was made: followed back through Tracer's own edits, each one
+        # starting where the one before it ended. A change by hand in between breaks the trail.
+        base, was, trail, expect = "", None, [], now_sum
+        for record, left, before, copy in edits[:EDITS_BACK]:
+            if left != expect or not copy:
+                break
+            trail.append(record)
+            was = self._saved(copy)
+            if was is not None and self._service_hash(a.ask("config", "--hash", a.service, text=was).text, a.service) == a.label:
+                base = copy
+                break
+            expect = before
+        if not base:
+            raise Refused(f"{c} was not made from {a.file} as it was before Tracer's edit: the file had been changed by hand "
+                          "already, so applying it would bring in that change too, and Tracer could not put it back",
+                          a.by_hand)
+        then, new = self._compose_service(a, was), self._compose_service(a)
+        rows = service_changes(then, new)
+        image = self._compose_image(a, new)
+        also = self._compose_dry(a)
+        _, _, words = self._container_now(a.d)
+        last, more = trail[0], len(rows) - CHANGES_SHOWN
+        when = time.strftime("%m-%d %H:%M", time.localtime(last.get("time", 0)))
+        checked = [
+            f"it exists, is {words}, and docker compose started it from {a.file} (service {a.service})",
+            f"only Tracer changed that file since {c} was made: "
+            + ("its edit" if len(trail) == 1 else f"{len(trail)} changes, the last") + f" approved by {last.get('by', '?')} at {when}",
+            "applying it changes: " + ("; ".join(rows[:CHANGES_SHOWN]) + (f"; and {more} more" if more > 0 else "") if rows else
+                                       "no setting of the service that reads differently, though docker compose finds it out of step"),
+            f"image {image} is on {self.here}: nothing is pulled or built",
+            f"the host's own docker compose reads the file and accepts the change (dry run). It runs as {a.owner}, from a "
+            "helper container that is removed afterwards"]
+        return Change(f"Apply {a.file} to container {c}", a.argv(None, *a.up), kind="compose_up",
+                      args={"container": c, "file": a.inner, "base": base, "after": now_sum}, lane=self.here, name=c,
+                      own=(f": {c}: ",), checked=checked,
+                      effect=a.cost + (f". It also makes: {', '.join(also)}" if also else ""),
+                      undo="the file is put back as it was when this container was made, and applied again",
+                      before={"id": (a.d.get("Id") or "")[:12], "file": now_sum}, command=a.said,
+                      again=lambda: self.compose_up(c), probe=self._container_probe(c), around=self._around_host)
+
+    def compose_back(self, container, file, base, after):
+        """What puts an applied compose file back: the file as it was when the container before this one was made is
+        written back, and applied again. Only while the file is still as it was applied, and the container is the
+        one made from it. Never a tool: built from the record of a compose_up."""
+        a = self._compose_app(container)
+        c = a.c
+        if a.inner != file:
+            raise Refused(f"{c} is no longer started from {file}")
+        inner, real, write, st = self._edit_target(file)
+        was = self._saved(base)
+        if was is None:
+            raise Refused(f"the copy of {inner} as it was before is gone (logs/fixes/backups/{base})")
+        try:
+            with open(real, "rb") as f:
+                now = f.read()
+        except OSError:
+            raise Refused(f"{inner} can't be read on {self.here}") from None
+        if self._sha(now) != after:
+            raise Refused(f"{inner} was changed again after it was applied: putting the older file back would lose that change",
+                          f"compare it by hand with logs/fixes/backups/{base}")
+        got = a.ask("config", "--hash", a.service)
+        if not got.ok or self._service_hash(got.text, a.service) != a.label:
+            raise Refused(f"{c} is no longer the container that fix made: it has been made again since", a.by_hand)
+        rows = service_changes(self._compose_service(a), self._compose_service(a, was))
+        image = self._compose_image(a, self._compose_service(a, was))
+        also = self._compose_dry(a, was)
+        more, saved = len(rows) - CHANGES_SHOWN, self._copy_name(inner)
+        diff = read_diff(now.decode("utf-8", "replace"), was.decode("utf-8", "replace"), inner, inner + " (as it was)")
+
+        def do():
+            put = self._put_file(inner, write, now, was, st, saved)
+            if not put.ok:
+                return put
+            up = run(a.argv(None, *a.up), timeout=90)
+            if not up.ok:
+                return Result(False, f"{inner} was put back, but applying it failed: {self._last(up.text)}. The file as it "
+                                     f"was applied is saved in logs/fixes/backups/{saved}")
+            return put
+        return Change(f"Put container {c} back as it was: {inner} goes back, and is applied again", a.argv(None, *a.up),
+                      kind="compose_back", args={"container": c, "file": inner, "base": str(base), "after": after, "saved": saved},
+                      lane=self.here, name=c, own=(f": {c}: ",),
+                      checked=[f"{inner} is still exactly as it was applied, and {c} is the container made from it",
+                               "the copy of the file as it was before is there",
+                               "going back changes: " + ("; ".join(rows[:CHANGES_SHOWN]) + (f"; and {more} more" if more > 0 else "")
+                                                         if rows else "no setting of the service that reads differently"),
+                               f"image {image} is still on {self.here}: nothing is pulled or built",
+                               "the host's own docker compose accepts the file as it was (dry run)"],
+                      effect=f"writes {inner} back as it was, then " + a.cost + (f". It also makes: {', '.join(also)}" if also else ""),
+                      no_undo="putting it back is not itself put back: make the edit and apply it again if it is wanted",
+                      before={"id": (a.d.get("Id") or "")[:12], "file": self._sha(now)}, diff=diff,
+                      command=f"Tracer writes the file itself, as {self._owner_name(st.st_uid)}; then: {a.said}",
+                      again=lambda: self.compose_back(c, file, base, after), do=do,
+                      probe=self._container_probe(c), around=self._around_host)
 
     def undo_of(self, kind, args, before):
         """The Change that puts back what a fix did, built here from what the record says was changed. None when
         there is nothing to put back. It is a fix like any other: checked, approved and watched."""
         if kind == "edit_file":
             return self.restore_file(args["path"], args["copy"], args["after"])
+        if kind == "compose_up":
+            return self.compose_back(args["container"], args["file"], args["base"], args["after"])
         if kind == "docker_start":
             return self.docker_stop(args["container"])
         if kind == "docker_stop":
@@ -2795,6 +3250,13 @@ class Toolbox:
               "cluster itself recorded. Use it early when something worked before: most faults follow a change.",
               "Looked at what changed in the last {since}", lambda since: self.what_changed(since),
               {"since": P("string", "How far back, e.g. 30m, 2h, 1d (default 1h, most 7d)")}),
+            t("problem_history", "Tracer's own record of earlier problems on these hosts and clusters: what its watch found, "
+              "when each started and cleared, the change just before it, the cause its trace found, and the fixes that were "
+              "run. Newest first. Use it first for any question about an earlier problem: what the last issue was, whether "
+              "something failed before, what happened last night. Docker's own events reach back only minutes on a busy host.",
+              "Looked up earlier problems {match}", lambda since, match: self.problem_history(since, match),
+              {"since": P("string", "How far back, e.g. 2h, 1d, 7d (default 24h, most 30d)"),
+               "match": P("string", "Only problems that name this, e.g. a container; words separated by |")}),
             t("k8s_contexts", "List Kubernetes contexts, which is active (*), and whether each login works.",
               "Listed Kubernetes contexts", self.k8s_contexts, needs_kube=True, per_cluster=False),
             t("k8s_use_context", "Switch the active context for this chat. The kubeconfig is not changed.",
@@ -2924,6 +3386,13 @@ class Toolbox:
                                          "old_text": P("string", "The exact lines to replace, as they are in the file", True),
                                          "new_text": P("string", "The lines to put in their place; empty removes them"),
                                          "reason": reason}, change=True),
+            t("compose_up", "Apply a compose file to a container it started, after your edit_file of that file was approved "
+              "and written: the container is removed and made again from the file (docker compose up -d for that one service), "
+              "which a restart does not do. Only for a compose file that Tracer itself edited, and only while nothing else "
+              "has changed it: a compose file changed by hand is the operator's to apply. It never pulls or builds an image. "
+              "Looks first and says what changes, asks the operator, then watches whether the container stays up.",
+              "Apply the compose file to container {container}",
+              reasoned(self.compose_up), {"container": cont, "reason": reason}, change=True),
             t("docker_restart", "Restart a container. Looks first, asks the operator, then watches whether it held.", "Restart container {container}",
               reasoned(self.docker_restart), {"container": cont, "reason": reason}, change=True),
             t("docker_start", "Start a stopped container. Looks first, asks the operator, then watches whether it stays up.", "Start container {container}",
