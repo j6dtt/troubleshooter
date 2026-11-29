@@ -105,13 +105,15 @@ INDEX = r'''<!doctype html>
         </span>
       </div>
       <div class="term-split">
-        <div class="pane-main">
-          <div id="cluster-block" hidden>
-            <h2 class="sect">kubernetes</h2>
+        <div class="pane-main lanes">
+          <div class="lane" role="group" aria-label="Hosts">
+            <h2 class="lane-head"><b>hosts</b><span id="host-sum"></span></h2>
+            <div id="hostcards" class="rows"></div>
+          </div>
+          <div id="cluster-block" class="lane kube" role="group" aria-label="Kubernetes" hidden>
+            <h2 class="lane-head"><b>kubernetes</b><span id="kube-sum"></span></h2>
             <div id="clusters" class="rows"></div>
           </div>
-          <h2 class="sect">hosts</h2>
-          <div id="hostcards" class="rows hosts"></div>
         </div>
         <aside id="map-side" class="pane-side" aria-label="Details">
           <div id="problems-pane">
@@ -302,6 +304,8 @@ CSS = r'''
 :root{color-scheme:dark;--ground:#0b0f14;--top:#0e131a;--panel:#121821;--deep:#0a0e13;--line:#1e2733;--line2:#2a3442;
 --text:#e6edf5;--muted:#9aa7b6;--cyan:#33e1ff;--cyan2:#2fb4ff;--blue:#3d7bff;--blue-text:#9cc0ff;--cyan-text:#7fe9ff;
 --ink:#06202a;--warn:#ffb547;--warn-text:#ffcf8a;--warn-ground:#2a2113;--ok:#4fd1a5;--bad:#ffb3a7;--run:#1c5a4a;
+--host-text:#9cc0ff;--host-ground:#0f1a30;--host-line:#23365c;--host-tag:#13203a;
+--kube-text:#cdb8ff;--kube-ground:#1a1530;--kube-line:#3a2f63;--kube-tag:#221a3d;--hot-ground:#1d180e;--hot-line:#6b5521;
 --mono:ui-monospace,"JetBrains Mono","SFMono-Regular",Menlo,Consolas,monospace}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--ground);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -470,6 +474,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
 .pane-main{flex:999 1 560px;gap:2px}
 .pane-side{flex:1 1 400px;gap:6px;border-left:1px solid var(--line);background:#0c1219}
 .pane-side.wide{flex:0 1 640px}
+#map-side{flex-basis:320px}
+#map-side.wide{flex-basis:640px}
+.pane-main,.pane-side,.pane-list,.pane-doc,.term-body{scrollbar-color:var(--line2) transparent;scrollbar-width:thin}
 .pane-list{flex:1 1 420px;padding:8px 10px 12px}
 .pane-doc{flex:999 1 520px;gap:8px;border-left:1px solid var(--line);background:#0c1219;padding:12px 18px 16px}
 .sect{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;font:inherit;font-weight:400;color:var(--muted);padding:10px 0 4px;border-bottom:1px solid var(--line)}
@@ -478,35 +485,54 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
 .ask-line{display:flex;gap:8px;align-items:center}
 .ask-line input{flex:1 1 auto}
 
-/* map: clusters and hosts as rows; what is selected opens in the pane beside them */
+/* map: two lanes, hosts and Kubernetes, each in its own colour, so neither is taken for the other. A cluster is
+   one card under its Supervisor and vSphere namespace. What is selected opens in the pane beside them. */
 .rows{display:flex;flex-direction:column}
-.mrow{display:flex;flex-direction:column;gap:6px;padding:8px 0 10px;border-bottom:1px solid var(--line);border-radius:4px}
-.mrow.flash{background:#13303a}
-.mrow .head{display:flex;flex-wrap:wrap;gap:2px 16px;align-items:baseline}
-.mrow .name{min-width:110px;font-weight:700;font-size:14px;overflow-wrap:anywhere}
-.mrow .mark{min-width:112px}
-.mrow .role{min-width:46px;color:var(--cyan-text)}
-.mrow .line{color:var(--muted);overflow-wrap:anywhere}
+.pane-main.lanes{flex-direction:row;flex-wrap:wrap;align-items:flex-start;align-content:flex-start;gap:0;padding:0}
+.lane{flex:1 1 340px;min-width:0;display:flex;flex-direction:column}
+.lane.kube{flex:1.4 1 400px;border-left:1px solid var(--line)}
+.lane-head{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;position:sticky;top:0;z-index:1;padding:9px 16px;font:inherit;font-weight:400;
+ color:var(--muted);background:var(--host-ground);border-bottom:1px solid var(--host-line)}
+.lane-head b{letter-spacing:2px;text-transform:uppercase;color:var(--host-text)}
+.lane.kube .lane-head{background:var(--kube-ground);border-bottom-color:var(--kube-line)}
+.lane.kube .lane-head b{color:var(--kube-text)}
+.kind{align-self:center;padding:0 6px;border-radius:4px;font-size:11px;text-transform:uppercase;background:var(--host-tag);color:var(--host-text)}
+.kind.k{background:var(--kube-tag);color:var(--kube-text)}
+.mrow{display:flex;flex-direction:column;gap:6px;padding:10px 16px 12px;border-bottom:1px solid var(--line)}
+.mrow.hot{background:var(--hot-ground)}
+.mrow .head{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline}
+.mrow .name{font-weight:700;font-size:14px;overflow-wrap:anywhere}
+.mrow .mark,.grp .mark{margin-left:auto;white-space:nowrap}
+.mrow .role{color:var(--muted)}
+.mrow .line,.grp .line{color:var(--muted);overflow-wrap:anywhere}
+.mrow .why,.grp-why{color:var(--warn-text);overflow-wrap:anywhere}
+.grp{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;padding:10px 16px 6px}
+.grp.sub{padding:4px 16px 6px 28px}
+.grp .name{font-weight:700;overflow-wrap:anywhere}
+.grp-why{padding:0 16px 4px 28px}
+.grp-note{padding:12px 16px 6px;color:var(--muted)}
+.tree{display:flex;flex-direction:column;gap:10px;margin:2px 16px 12px 34px;padding-left:14px;border-left:1px solid var(--line2)}
+.tree.top{margin-left:16px;padding-left:0;border-left:0}
+.tree .mrow{padding:10px 12px;border:1px solid var(--line);border-radius:6px}
+.tree .mrow.hot{border-color:var(--hot-line)}
 .mrow .hostname{min-height:0;padding:0;border:0;border-radius:4px;text-align:left;color:inherit;font:inherit;font-weight:700;font-size:14px;text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:4px}
 .mrow .hostname:hover,.mrow .hostname[aria-pressed="true"]{color:var(--cyan-text);text-decoration-color:var(--cyan)}
-.mrow>.warn,.mrow>.muted{padding-left:16px}
-.cardlinks{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-left:16px;color:var(--muted)}
-.cardlinks button{min-height:28px;padding:0 8px;border:0;border-radius:4px;color:var(--cyan-text);font:inherit}
-.spaces{display:flex;flex-wrap:wrap;gap:6px;padding-left:16px}
+.spaces{display:flex;flex-wrap:wrap;gap:6px}
 .spaces button{min-height:28px;padding:0 10px;border-radius:4px;font:inherit}
 .spaces button.hot{color:var(--warn-text);border-color:#8a6526;background:var(--warn-ground)}
 .spaces button[aria-pressed="true"]{outline:2px solid var(--cyan);outline-offset:1px}
 .spaces .sys{padding:0 6px;border:0;color:var(--muted);text-decoration:underline;text-align:left}
-.squares{display:flex;flex-wrap:wrap;gap:4px;padding-left:16px}
+.squares{display:flex;flex-wrap:wrap;gap:4px}
 .squares button,.sq{display:inline-block;width:20px;height:20px;min-height:0;padding:0;border-radius:4px;border:2px solid transparent}
 .sq{width:12px;height:12px;border-radius:3px}
 .running{background:var(--run)}
 .restarting,.unhealthy{background:#3a2a10;border:2px solid var(--warn)!important}
 .exited,.created,.dead,.paused,.removing{background:none;border:2px dashed #7b8794!important}
 .squares button[aria-pressed="true"]{outline:2px solid var(--cyan);outline-offset:2px}
-.listlink{align-self:flex-start;min-height:24px;margin-left:16px;padding:0;border:0;color:var(--muted);font:inherit;text-align:left;text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.listlink{align-self:flex-start;min-height:24px;padding:0;border:0;color:var(--muted);font:inherit;text-align:left;text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
 .listlink:hover,.listlink[aria-pressed="true"]{color:var(--cyan-text);text-decoration-color:var(--cyan)}
-.meters{display:inline-flex;flex-wrap:wrap;gap:2px 18px;align-items:center;color:var(--muted)}
+.meters{display:flex;flex-wrap:wrap;gap:2px 14px;align-items:center;color:var(--muted)}
+.lane .mt{gap:6px}.lane .meter{width:44px}
 .mt{display:inline-flex;gap:8px;align-items:center;white-space:nowrap}
 .meter{display:inline-block;width:60px;height:6px;border-radius:3px;background:var(--line)}
 .meter span{display:block;height:6px;border-radius:3px;background:var(--cyan2)}
@@ -1405,90 +1431,129 @@ JS = r'''"use strict";
     // when it was checked is in the top bar; here only why a check failed, or that the first one is running
     $("map-when").textContent = h.failed ? "The last check failed: " + h.failed : h.checked ? "" : "First check is running...";
     $("map-when").className = h.failed ? "warn" : "";
-    // clusters
+    var hostNames = (h.hosts || []).map(function (x) { return x.name; });
+    function brief(p, lead) {   // a problem as its own card says it: without the name the card already carries
+      var t = p.text;
+      if (lead && t.indexOf(lead) === 0) t = t.slice(lead.length);
+      return t.replace(/^(kubernetes \S+|docker|swarm|host): /, "");
+    }
+    function whys(box, list, lead, cls) {   // what is wrong, on the card itself: two at most, all of them are in open problems
+      list.slice(0, 2).forEach(function (p) { box.appendChild(el("div", cls || "why", "▲ " + brief(p, lead))); });
+      if (list.length > 2) box.appendChild(el("div", (cls || "why") + " muted", "+ " + (list.length - 2) + " more in open problems"));
+    }
+    function markOf(c, n) {
+      return el("span", "mark " + (n || c.expired || c.paused ? "warn" : c.blind ? "muted" : "okc"),
+        n ? "▲ " + n + (n === 1 ? " problem" : " problems") : c.expired ? "login expired" : c.paused ? "paused" : c.blind ? "○ can't see" : "● healthy");
+    }
+    // Kubernetes: a cluster shows once. Its machines (seen from the Supervisor) and what runs in it (seen with a login
+    // to it) are one card, under the vSphere namespace and the Supervisor it belongs to.
     var cl = $("clusters"); clear(cl);
     $("cluster-block").hidden = !h.clusters.length;
-    var ROLE = { supervisor: "Supervisor", namespace: "vSphere namespace", cluster: "Kubernetes", vks: "VKS cluster" };
-    var ORDER = { supervisor: 0, namespace: 1, vks: 2, cluster: 3 };
-    var cards = {};
-    function goCard(name) {
-      var t = cards[name];
-      if (!t) return;
-      t.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
-      t.classList.add("flash");
-      setTimeout(function () { t.classList.remove("flash"); }, 1600);
+    var by = { supervisor: [], namespace: [], vks: [], cluster: [] };
+    h.clusters.forEach(function (c) { (by[c.role] || by.cluster).push(c); });
+    function tail(c) { return c.name.split("/").pop(); }
+    var used = {}, clusterCount = 0;
+    function insideOf(v) {   // the login to this very cluster; not guessed when two clusters share the name
+      var t = tail(v);
+      if (by.vks.filter(function (x) { return tail(x) === t; }).length !== 1) return null;
+      return by.cluster.filter(function (x) { return x.name === t || x.name.slice(-t.length - 1) === "." + t; })[0] || null;
     }
-    function linkRow(card, label, names) {
-      if (!names.length) return;
-      var row = el("div", "cardlinks");
-      row.appendChild(el("span", "", label));
-      names.forEach(function (n) {
-        var b = el("button", "", n.label);
+    function spacesRow(card, c) {   // pods per namespace: select one to see its pods; system ones fold away
+      if (!c.spaces || !c.spaces.length) return;
+      var sp = el("div", "spaces"), sysPods = 0, sysSpaces = 0, all = !!showSystem[c.name];
+      sp.setAttribute("aria-label", "Pods per namespace");
+      c.spaces.forEach(function (s) {
+        var system = SYSTEM.test(s.name) && !s.problems;
+        if (system) { sysPods += s.pods; sysSpaces += 1; }
+        if (system && !all) return;
+        var b = el("button", s.problems ? "hot" : "", s.name + " " + s.pods + (s.problems ? " ▲" + s.problems : ""));
         b.type = "button";
-        b.title = "Go to the card of " + n.target;
-        b.addEventListener("click", function () { goCard(n.target); });
-        row.appendChild(b);
+        b.title = "Show the " + s.pods + " pods in namespace " + s.name + (s.problems ? ", " + s.problems + " need a look" : "");
+        b.setAttribute("aria-pressed", String(!!space && space.cluster === c.name && space.namespace === s.name));
+        b.addEventListener("click", function () { openSpace(c.name, s.name); });
+        sp.appendChild(b);
       });
-      card.appendChild(row);
+      if (sysSpaces) {
+        var t = el("button", "sys", all ? "Hide system namespaces"
+          : "+ " + sysPods + " system pods in " + sysSpaces + (sysSpaces === 1 ? " namespace" : " namespaces"));
+        t.type = "button";
+        t.title = "kube-system, vmware-system-*, tkg-system and the like: run by Kubernetes and VMware, not your apps";
+        t.addEventListener("click", function () { showSystem[c.name] = !all; drawMap(); });
+        sp.appendChild(t);
+      }
+      if (c.more_spaces) sp.appendChild(el("span", "muted", "+" + c.more_spaces + " more"));
+      card.appendChild(sp);
     }
-    var sorted = h.clusters.slice().sort(function (a, b) { return (a.role in ORDER ? ORDER[a.role] : 3) - (b.role in ORDER ? ORDER[b.role] : 3); });
-    sorted.forEach(function (c) {
-      var card = el("div", "mrow" + (c.problems ? " hot" : c.expired || c.paused ? " stale" : ""));
-      cards[c.name] = card;
+    function clusterCard(v, inside) {   // v: the VKS cluster as its Supervisor sees it; inside: the login to it; either may be missing
+      clusterCount += 1;
+      if (inside) used[inside.name] = true;
+      var n = (v ? v.problems : 0) + (inside ? inside.problems : 0);
+      var state = { expired: !!(inside && inside.expired), paused: !!(v && v.paused), blind: !!(inside && inside.blind) };
+      var card = el("div", "mrow" + (n ? " hot" : ""));
       var head = el("div", "head");
-      head.appendChild(el("span", "name", c.name));
-      head.appendChild(el("span", "mark " + (c.problems || c.expired || c.paused ? "warn" : c.blind ? "muted" : "okc"),
-        c.problems ? "▲ " + c.problems + (c.problems === 1 ? " problem" : " problems")
-          : c.expired ? "login expired" : c.paused ? "paused" : c.blind ? "○ can't see" : "● healthy"));
-      var line = c.expired ? "run ./ts login on the hub" : c.line.replace(/^vSphere namespace [^:]+: /, "");
-      head.appendChild(el("span", "line", (ROLE[c.role] || c.kind) + " · " + line));
+      head.appendChild(el("span", "kind k", "cluster"));
+      head.appendChild(el("span", "name", v ? tail(v) : inside.name));
+      head.appendChild(markOf(state, n));
       card.appendChild(head);
-      if (endsSoon(c)) card.appendChild(el("span", "warn", "login ends in " + until(c.expires) + ": ./ts login renews it"));
-      if (c.spaces && c.spaces.length) {  // pods per namespace: select one to see its pods; system ones fold away
-        var sp = el("div", "spaces"), sysPods = 0, sysSpaces = 0, all = !!showSystem[c.name];
-        sp.setAttribute("aria-label", "Pods per namespace");
-        c.spaces.forEach(function (s) {
-          var system = SYSTEM.test(s.name) && !s.problems;
-          if (system) { sysPods += s.pods; sysSpaces += 1; }
-          if (system && !all) return;
-          var b = el("button", s.problems ? "hot" : "", s.name + " " + s.pods + (s.problems ? " ▲" + s.problems : ""));
-          b.type = "button";
-          b.title = "Show the " + s.pods + " pods in namespace " + s.name + (s.problems ? ", " + s.problems + " need a look" : "");
-          b.setAttribute("aria-pressed", String(!!space && space.cluster === c.name && space.namespace === s.name));
-          b.addEventListener("click", function () { openSpace(c.name, s.name); });
-          sp.appendChild(b);
-        });
-        if (sysSpaces) {
-          var t = el("button", "sys", all ? "Hide system namespaces"
-            : "+ " + sysPods + " system pods in " + sysSpaces + (sysSpaces === 1 ? " namespace" : " namespaces"));
-          t.type = "button";
-          t.title = "kube-system, vmware-system-*, tkg-system and the like: run by Kubernetes and VMware, not your apps";
-          t.addEventListener("click", function () { showSystem[c.name] = !all; drawMap(); });
-          sp.appendChild(t);
-        }
-        if (c.more_spaces) sp.appendChild(el("span", "muted", "+" + c.more_spaces + " more"));
-        card.appendChild(sp);
-      }
-      if (c.role === "namespace") {  // its VKS clusters, each with its own card
-        linkRow(card, "VKS clusters:", h.clusters.filter(function (x) { return x.role === "vks" && x.context === c.name; })
-          .map(function (x) { return { label: x.name.split("/").pop(), target: x.name }; }));
-      }
-      if (c.role === "vks") {  // the cluster seen from inside, when you have a login to it
-        var short = c.name.split("/").pop();
-        linkRow(card, "Inside:", h.clusters.filter(function (x) {
-          return x.role === "cluster" && (x.name === short || x.name.slice(-short.length - 1) === "." + short);
-        }).map(function (x) { return { label: x.name, target: x.name }; }));
-      }
-      cl.appendChild(card);
+      var parts = [];   // each side in a few words: how many need a look is the mark's to say, and what they are comes under it
+      if (v) parts.push(/^\d+ of \d+ machines/.test(v.line) ? v.line.split(";")[0] : v.line.replace(/^paused: /, ""));
+      if (inside) parts.push(inside.expired ? "run ./ts login on the hub to look inside"
+        : /^\d+ nodes?,/.test(inside.line) ? inside.line.split(";")[0].replace(/ in all namespaces$/, "") : inside.line);
+      else parts.push("no login to look inside it");
+      card.appendChild(el("div", "line", parts.join(" \u00b7 ")));
+      whys(card, h.problems.filter(function (p) {
+        return (inside && p.lane === inside.name) || (v && p.lane === v.context && p.text.indexOf("VKS cluster " + v.name + ":") === 0);
+      }), v ? "VKS cluster " + v.name + ": " : "");
+      if (inside && endsSoon(inside)) card.appendChild(el("span", "warn", "login ends in " + until(inside.expires) + ": ./ts login renews it"));
+      if (inside) spacesRow(card, inside);
+      return card;
+    }
+    function groupRow(c, what, sub) {   // a Supervisor, or a vSphere namespace on one: a line, with the clusters under it
+      var row = el("div", "grp" + (sub ? " sub" : ""));
+      if (sub) row.appendChild(el("span", "muted", "\u203a"));
+      row.appendChild(el("span", "name", c.name));
+      var line = c.expired ? "run ./ts login on the hub"
+        : c.line.replace(/^vSphere namespace [^:]+: /, "").replace(/^\d+ VKS cluster\(s\)(?: \([^)]*\))?,\s*/, "")
+          .replace(/; this login sees only its vSphere namespaces, each on its own card$/, "").replace(/; \d+ need a look$/, "");
+      row.appendChild(el("span", "line", what + " \u00b7 " + line));
+      row.appendChild(markOf(c, c.problems));
+      cl.appendChild(row);
+      var box = el("div", "grp-why");
+      whys(box, h.problems.filter(function (p) { return p.lane === c.name && p.text.indexOf("VKS cluster ") !== 0; }), "", "grp-line");
+      if (endsSoon(c)) box.appendChild(el("div", "warn", "login ends in " + until(c.expires) + ": ./ts login renews it"));
+      if (box.firstChild) cl.appendChild(box);
+    }
+    function clustersOf(context, top) {   // the VKS clusters one login lists, each a card
+      var kids = by.vks.filter(function (v) { return v.context === context; });
+      if (!kids.length) return;
+      var tree = el("div", "tree" + (top ? " top" : ""));
+      kids.forEach(function (v) { v.drawn = true; tree.appendChild(clusterCard(v, insideOf(v))); });
+      cl.appendChild(tree);
+    }
+    function namespaceBlock(ns, sub) { groupRow(ns, "vSphere namespace", sub); clustersOf(ns.name, false); }
+    by.supervisor.forEach(function (sup) {
+      groupRow(sup, "Supervisor", false);
+      clustersOf(sup.name, false);
+      by.namespace.filter(function (ns) { return ns.parent === sup.name; }).forEach(function (ns) { ns.drawn = true; namespaceBlock(ns, true); });
     });
+    by.namespace.filter(function (ns) { return !ns.drawn; }).forEach(function (ns) { namespaceBlock(ns, false); });
+    var loose = by.vks.filter(function (v) { return !v.drawn; }).map(function (v) { return clusterCard(v, insideOf(v)); })
+      .concat(by.cluster.filter(function (c) { return !used[c.name]; }).map(function (c) { return clusterCard(null, c); }));
+    if (loose.length) {   // clusters with no Supervisor in sight: any Kubernetes that is not VKS, or a login to the cluster alone
+      if (cl.firstChild) cl.appendChild(el("div", "grp-note", "other clusters"));
+      var rest = el("div", "tree top");
+      loose.forEach(function (card) { rest.appendChild(card); });
+      cl.appendChild(rest);
+    }
     // hosts
     var hc = $("hostcards"); clear(hc);
     var boxes = 0;
     (h.hosts || []).forEach(function (host) {
-      var n = laneProblems(host.name), list = host.containers || [];
+      var mine = h.problems.filter(function (p) { return p.lane === host.name; }), n = mine.length, list = host.containers || [];
       boxes += list.length;
-      var card = el("div", "mrow" + (n ? " hot" : ""));
+      var card = el("div", "mrow" + (n || host.error ? " hot" : ""));
       var head = el("div", "head");
+      head.appendChild(el("span", "kind", "host"));
       var who = el("button", "name hostname", host.name);   // the host's name opens the list of all its containers
       who.type = "button";
       who.title = "List all containers on " + host.name;
@@ -1496,18 +1561,9 @@ JS = r'''"use strict";
       who.addEventListener("click", function () { openHost(host.name); });
       head.appendChild(who);
       if (host.role) head.appendChild(el("span", "role", host.role));
-      head.appendChild(el("span", n ? "warn" : "okc", n ? "▲ " + n : "● ok"));
-      var m = el("span", "meters");
-      if (host.load !== null && host.load !== undefined) meter(m, "load", pct(host.load, host.cpus || 1), host.load.toFixed(1));
-      if (host.memory) { var mp = pct(host.memory[0], host.memory[1]); meter(m, "mem", mp, mp + "%"); }
-      if (host.disks && host.disks.length) {
-        var worst = host.disks.slice().sort(function (a, b) { return b[0] - a[0]; })[0];
-        meter(m, "disk", worst[0], worst[0] + "%");
-        m.lastChild.title = "Fullest: " + worst[1];
-      }
-      if (m.firstChild) head.appendChild(m);
+      head.appendChild(el("span", "mark " + (n || host.error ? "warn" : "okc"), n ? "▲ " + n + (n === 1 ? " problem" : " problems") : host.error ? "▲ not answering" : "● healthy"));
       card.appendChild(head);
-      if (host.error) card.appendChild(el("p", "warn", host.error));
+      if (host.error) card.appendChild(el("div", "why", host.error));
       if (list.length) {
         var sq = el("div", "squares");
         sq.setAttribute("aria-label", list.length + " containers");
@@ -1528,11 +1584,28 @@ JS = r'''"use strict";
         all.addEventListener("click", function () { openHost(host.name); });
         card.appendChild(all);
       }
+      if (!host.error) whys(card, mine, host.name + " ");   // a host that does not answer has said why above
+      var m = el("div", "meters");
+      if (host.load !== null && host.load !== undefined) meter(m, "load", pct(host.load, host.cpus || 1), host.load.toFixed(1));
+      if (host.memory) { var mp = pct(host.memory[0], host.memory[1]); meter(m, "mem", mp, mp + "%"); }
+      if (host.disks && host.disks.length) {
+        var worst = host.disks.slice().sort(function (a, b) { return b[0] - a[0]; })[0];
+        meter(m, "disk", worst[0], worst[0] + "%");
+        m.lastChild.title = "Fullest: " + worst[1];
+      }
+      if (m.firstChild) card.appendChild(m);
       hc.appendChild(card);
     });
-    var hostCount = (h.hosts || []).length, clusterCount = h.clusters.length;
-    $("map-sum").textContent = hostCount + (hostCount === 1 ? " host, " : " hosts, ") + boxes + (boxes === 1 ? " container" : " containers")
-      + (clusterCount ? " \u00b7 " + clusterCount + (clusterCount === 1 ? " cluster" : " clusters") : "");
+    // the counts: once in the head line, and each lane's own with how many of its things need a look
+    var hostCount = hostNames.length, supCount = by.supervisor.length;
+    var hostTrouble = h.problems.filter(function (p) { return hostNames.indexOf(p.lane) >= 0; }).length, kubeTrouble = h.problems.length - hostTrouble;
+    var hostWords = hostCount + (hostCount === 1 ? " host, " : " hosts, ") + boxes + (boxes === 1 ? " container" : " containers");
+    var kubeWords = clusterCount + (clusterCount === 1 ? " cluster" : " clusters") + (supCount ? " on " + supCount + (supCount === 1 ? " supervisor" : " supervisors") : "");
+    function look(n) { return n ? "▲ " + n + (n === 1 ? " needs a look" : " need a look") : ""; }
+    $("map-sum").textContent = hostWords + (h.clusters.length ? " \u00b7 " + kubeWords : "");
+    $("host-sum").textContent = look(hostTrouble);   // the totals are in the head line, once
+    $("host-sum").className = $("kube-sum").className = "warn";
+    $("kube-sum").textContent = look(kubeTrouble);
     // problems: a line each, what is known about it under it, then what can be done
     var n = h.problems.length;
     $("problem-count").textContent = n ? n : "none";

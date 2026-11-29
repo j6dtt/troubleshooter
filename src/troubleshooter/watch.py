@@ -131,10 +131,14 @@ def kube_survey(box):
     with ThreadPoolExecutor(max_workers=8) as pool:
         parts = list(pool.map(box._k8s_summary, ids))
     kinds = {cid: box.kind_of(cid) for cid in ids}
+    api = lambda cid: getattr(box.clusters.get(cid), "api", "") or ""
+    supervisors = {api(cid): cid for cid in ids if kinds[cid] == "supervisor" and api(cid)}
     for cid, part in zip(ids, parts):
         _section(found, part, lines)
         if lines and lines[-1]["kind"] == "Kubernetes":
             lines[-1]["role"] = kinds[cid]
+            if kinds[cid] == "namespace":   # the Supervisor it is on, where there is a login to that too: the map draws it under it
+                lines[-1]["parent"] = supervisors.get(api(cid), "")
             lines[-1]["expired"] = part.splitlines()[0].endswith(EXPIRED)
             lines[-1]["expires"] = getattr(box.clusters.get(cid), "expires", 0) or 0   # 0: the token has no end, or does not say
             # a namespace where this login sees nothing: not healthy, just unknown

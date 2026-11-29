@@ -29,6 +29,9 @@ What you get after this:
 - The watch looks every 20 s (was 60) and the page reads it
   every 10 s (was 30): a problem shows or clears in about
   half a minute.
+- The Map has two lanes, hosts and Kubernetes, each in its own
+  colour, and a cluster shows once: one card under its
+  Supervisor and vSphere namespace.
 
 
 ## Step 1. Keep a way back
@@ -107,7 +110,7 @@ LC_ALL=C sh -c 'cat src/troubleshooter/*.py src/troubleshooter/help.txt | sha256
 It should print:
 
 ```
-faee72572603
+c7323f4c6d58
 ```
 
 - It covers all 20 `.py` files and `help.txt`, not only the 14.

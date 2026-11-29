@@ -2359,7 +2359,7 @@ class Page(unittest.TestCase):
         self.assertEqual(state["hosts"][0]["name"], self.site.health.box.here)
         self.assertEqual(state["clusters"], [{"name": "vks-a", "kind": "Kubernetes", "line": "3 nodes", "problems": 0,
                                               "role": "", "expired": False, "expires": 0, "paused": False, "blind": False,
-                                              "context": "", "spaces": [], "more_spaces": 0}])
+                                              "context": "", "parent": "", "spaces": [], "more_spaces": 0}])
 
     def test_a_host_that_cannot_say_is_shown_with_the_reason(self):
         patch, s = on("host-01", hub_host="host-01", agent_hosts=("host-02", "host-03"), kube_dir="/none", log_dir=self.s.log_dir)
@@ -2896,6 +2896,16 @@ class VsphereScope(unittest.TestCase):
     def survey(self):
         got = watch.kube_survey(self.box)
         return got, {row["where"]: row for row in got["lines"]}
+
+    def test_a_namespace_names_the_supervisor_it_is_on(self):
+        """The map draws a vSphere namespace under its Supervisor: the two logins share the Supervisor's address."""
+        _, lines = self.survey()
+        self.assertEqual(lines["team-a"]["parent"], "sup-ip")
+        self.assertNotIn("parent", lines["sup-ip"])
+        self.assertNotIn("parent", lines["prod1"])                       # a workload cluster is tied to its VKS cluster by name
+        del self.box.clusters["sup-ip"]                                  # only the namespace login: it stands by itself
+        _, lines = self.survey()
+        self.assertEqual(lines["team-a"]["parent"], "")
 
     def test_each_login_gets_its_own_kind_of_card(self):
         got, cards = self.survey()
@@ -4845,6 +4855,28 @@ class FixOnThePage(unittest.TestCase):
             found = watch.local_map(tools.Toolbox(Settings(kube_dir="/none"), clusters={}))
         self.assertEqual(found["containers"], [])
         self.assertIn(".mrow .hostname", webpage.CSS)
+
+    def test_the_map_is_two_lanes_and_a_cluster_shows_once(self):
+        page, css, js = webpage.INDEX, webpage.CSS, webpage.JS
+        for part in ('<div class="pane-main lanes">', '<div class="lane" role="group" aria-label="Hosts">', 'id="host-sum"',
+                     '<div id="cluster-block" class="lane kube" role="group" aria-label="Kubernetes" hidden>', 'id="kube-sum"'):
+            self.assertIn(part, page)
+        self.assertLess(page.index('id="hostcards"'), page.index('id="clusters"'))   # hosts on the left, Kubernetes on the right
+        for part in (".pane-main.lanes{flex-direction:row;flex-wrap:wrap", ".lane.kube .lane-head{background:var(--kube-ground)",
+                     ".lane-head b{", ".kind.k{background:var(--kube-tag);color:var(--kube-text)}", "--host-text:#9cc0ff", "--kube-text:#cdb8ff",
+                     ".mrow.hot{background:var(--hot-ground)}", ".tree{", ".grp.sub{", "position:sticky"):
+            self.assertIn(part, css)
+        for part in ("function clusterCard(v, inside)", "function insideOf(v)", "function groupRow(c, what, sub)", "function namespaceBlock(ns, sub)",
+                     'ns.parent === sup.name', '"other clusters"', '"no login to look inside it"', "function whys(box, list, lead, cls)",
+                     'el("span", "kind k", "cluster")', 'el("span", "kind", "host")', '" more in open problems"',
+                     # two clusters of one name: the login is not guessed onto either
+                     "if (by.vks.filter(function (x) { return tail(x) === t; }).length !== 1) return null;",
+                     # the totals once, in the head line; a lane says only what needs a look in it
+                     '$("host-sum").textContent = look(hostTrouble);', '$("kube-sum").textContent = look(kubeTrouble);'):
+            self.assertIn(part, js)
+        for gone in ("cardlinks", "goCard", '"Inside:"', '"VKS clusters:"', "each with its own card"):
+            self.assertNotIn(gone, js + css)                             # the cards that pointed at each other are one card now
+        self.assertIn('"parent": c.get("parent", "")', inspect.getsource(autotrace.Health.state))
 
     def test_every_page_is_a_panel_as_trace_is(self):
         """Map, What changed and the Library are each one panel that fills the window: a head line, the lines,

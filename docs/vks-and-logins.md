@@ -39,40 +39,39 @@ Docker hosts (hub + agents)
   address, no host with enough memory), Tracer says so and stops
   there.
 
-## The cards (Map → Kubernetes)
+## The Kubernetes lane (Map)
+
+Drawn as it hangs together; a cluster shows once.
 
 ```
-Supervisor          login ok, or expired
+Supervisor          a line: login ok, or expired
   (named by its      a namespace user sees nothing
    address)          across it: not a problem
 
-vSphere namespace   "2 VKS cluster(s) (prod1, …),
-  (team-a)          14 VMs, 6 claims"
-                    problems: a claim not Bound,
+  › vSphere         a line under its Supervisor:
+    namespace       "14 VMs, 6 claims"
+    (team-a)        problems: a claim not Bound,
                     a vSphere Pod in trouble
-                    buttons: each VKS cluster's card
 
-VKS cluster         from the Supervisor: control plane,
-  (team-a/          worker pools, machines, their VMs
-   prod1)           button "Inside:" → the cluster's own
-                    card, when you have a login to it
-
-Kubernetes          from inside: nodes, pods in every
-  (prod1)            namespace
+      cluster       one card under its namespace:
+      (prod1)       from the Supervisor: machines,
+                    their VMs
+                    from inside, when you have a
+                    login to it: nodes, pods, and
+                    a button per namespace
 ```
 
-- Select a button on a card: the page scrolls to that card and
-  outlines it for a moment.
+- A cluster with no login to it says "no login to look inside it".
+- A cluster that is not on VKS comes last, under "other clusters".
 - **Not problems:**
   - "no permission" (Forbidden)
   - restarts whose last one was over an hour ago
   - pods that failed over a day ago and were left behind (Evicted,
     a job's Error). The card counts them as "N old failed pod(s)
     left over".
-- **Login expired:** orange dashed border, "login expired" in the
-  corner. Not a problem, not traced. Log in again; the card is back
-  within a minute.
-- Two contexts on the same vSphere namespace make one card.
+- **Login expired:** "login expired" on its line or card. Not a
+  problem, not traced. Log in again; it is back within a minute.
+- Two contexts on the same vSphere namespace make one line.
 - A tool asked in a chat still tells the model about old restarts
   and when they were ("restarted 9 times, last 40 days ago").
 

@@ -548,24 +548,29 @@ points below a namespace (a VM that never gets an address, a host
 out of memory), Tracer says so: that is for the vSphere admin. Give
 it a login with namespace rights, never a vCenter admin account.
 
-Each login gets its own card on the page and its own kind of check:
+Each login has its own kind of check. On the Map they are drawn as
+they hang together, and a cluster shows once:
 
-  Supervisor          (the context named by its address, no
-                      namespace) login ok or expired; nothing more,
+  Supervisor          a line: login ok or expired; nothing more,
                       a namespace user sees nothing across it
-  vSphere namespace   its VKS clusters, VMs and claims; a claim not
-                      Bound and a vSphere Pod in trouble are problems
-  VKS cluster         seen from the Supervisor: control plane,
-                      worker pools, machines and their VMs
-  Kubernetes          a cluster seen from inside (prod1):
-                      nodes and pods in every namespace
+    > vSphere         a line under its Supervisor: its VMs and
+      namespace       claims; a claim not Bound and a vSphere Pod
+                      in trouble are problems
+        cluster       one card under its namespace, with both
+                      views: from the Supervisor its machines and
+                      their VMs, and from inside (a login to
+                      prod1) its nodes and pods by namespace
+
+A cluster with no login to it says "no login to look inside it".
+A cluster that is not on VKS, or a login to a cluster alone, comes
+last under "other clusters".
 
 Not problems: "no permission" (Forbidden), restarts whose last one
 was over an hour ago, and pods that failed over a day ago and were
 left behind (Evicted, a job's Error); those are counted as "old
-failed pods left over". An expired login shows "login expired" with
-an orange dashed border; it is not traced. Two contexts on the same
-vSphere namespace make one card.
+failed pods left over". An expired login shows "login expired"; it
+is not traced. Two contexts on the same vSphere namespace make one
+line.
 
 YOUR OWN LOGINS ON THE PAGE (kube-home)
 
@@ -689,10 +694,18 @@ Every page is one panel, laid out like ./ts: a head line that says
 where you are, the lines, and a status line at the bottom that
 says the state now. What a page can do is written /like-this.
 
-  Map            the first page. Each cluster and each host is a
-                 row; a host's containers are squares. Beside
-                 them: the open problems, each with /open-trace
-                 (or /watch-it, or /open-the-fix) and /trace-this.
+  Map            the first page. Two lanes, each in its own
+                 colour: HOSTS (blue) on the left, KUBERNETES
+                 (violet) on the right; a lane's head says how
+                 many of its things need a look. A host is a
+                 row, its containers are squares. A cluster is
+                 one card, under its Supervisor and its vSphere
+                 namespace: its machines and, where there is a
+                 login to it, its nodes, pods and namespaces. A
+                 row or card with a problem is tinted and says
+                 what the problem is. Beside the lanes: the
+                 open problems, each with /open-trace (or
+                 /watch-it, or /open-the-fix) and /trace-this.
                  Select a square for that container's logs and
                  changes. Select a host's name (or "list them"
                  under its squares) for all its containers: name,

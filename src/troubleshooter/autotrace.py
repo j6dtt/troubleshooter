@@ -413,7 +413,7 @@ class Health:
                     "clusters": [{"name": c["where"], "kind": c["kind"], "line": c["line"], "problems": c["problems"],
                                   "role": c.get("role", ""), "expired": c.get("expired", False), "expires": c.get("expires", 0),
                                   "paused": c.get("paused", False), "blind": c.get("blind", False),
-                                  "context": c.get("context", ""), "spaces": c.get("spaces", []),
+                                  "context": c.get("context", ""), "parent": c.get("parent", ""), "spaces": c.get("spaces", []),
                                   "more_spaces": c.get("more_spaces", 0)}
                                  for c in self.lines if c["kind"] in ("Kubernetes", "VKS cluster")]}
 
