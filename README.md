@@ -82,6 +82,13 @@ Settings are in the block at the top of `compose.yaml`, your own copy of
 `compose.example.yaml`. It is never in git, so host names and ports stay local.
 Secrets go in `.env` (`LLM_API_KEY`, empty for vLLM).
 
+A model server that wants a login first (OAuth client credentials): set
+`llm-token-url`, and `llm-token-scope` if it asks for one, and put
+`LLM_CLIENT_ID` and `LLM_CLIENT_SECRET` in `.env`. Tracer asks for an access
+token, keeps it in memory, and asks again before it ends or when the model
+server refuses it. `./ts check` shows the login and how long a token lasts.
+The steps are in [docs/model-login.md](docs/model-login.md).
+
 ## Runbooks
 
 `./ts learn /apps/myapp` drafts `runbooks/<host>/myapp.md` from the app's

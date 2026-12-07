@@ -713,6 +713,266 @@ class Retry(unittest.TestCase):
         self.assertIn("[ok] Tool calling", out.getvalue())
 
 
+class Answer(io.BytesIO):
+    """What a made-up server sends back, read the way a reply from urlopen is."""
+
+    def __init__(self, said):
+        super().__init__(said if isinstance(said, bytes) else json.dumps(said).encode())
+        self.headers = {"Content-Type": "application/json"}
+
+
+class ModelLogin(unittest.TestCase):
+    """A model server that wants a login first: a client id and secret buy an access token (llm-token-url)."""
+    LOGIN, MODEL = "https://login.example/oauth2/token", "https://gpt.example/v1"
+    S = dict(llm_url=MODEL, llm_model="gpt-5.4", llm_token_url=LOGIN, llm_token_scope="models:use",
+             llm_client_id="tracer-client", llm_client_secret="s3cr3t-value")
+
+    def setUp(self):
+        llm._tokens.clear()
+        self.sent, self.notes, self.given, self.lasts, self.now, self.code = [], [], 0, 3600, 1000.0, 401
+        self.refused = lambda token: False   # the tokens the model server will not take
+        self.login_says = []                 # (status, reply) for the next logins, before the usual answer
+        for target, name, new in ((llm.urllib.request, "urlopen", self.server), (llm, "note", self.notes.append),
+                                  (llm.time, "time", lambda: self.now)):
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(llm._tokens.clear)
+
+    def no(self, url, code, said):
+        return llm.urllib.error.HTTPError(url, code, "refused", {}, Answer(said))
+
+    def server(self, req, timeout=None, context=None):
+        url = req.full_url
+        if url == self.LOGIN:
+            form = dict(llm.urllib.parse.parse_qsl(req.data.decode(), keep_blank_values=True))
+            self.sent.append(("login", form, req.get_header("Content-type"), context))
+            if self.login_says:
+                code, said = self.login_says.pop(0)
+                if code != 200:
+                    raise self.no(url, code, said)
+                return Answer(said)
+            self.given += 1
+            lasts = {"expires_in": self.lasts} if self.lasts else {}
+            return Answer({"access_token": f"token-{self.given}", "token_type": "bearer", **lasts})
+        token = (req.get_header("Authorization") or "").replace("Bearer ", "")
+        self.sent.append(("model", url, token))
+        if self.refused(token):
+            raise self.no(url, self.code, {"error": {"message": "This token is not valid any more"}})
+        if url.endswith("/models"):
+            return Answer({"data": [{"id": "gpt-5.4"}]})
+        return Answer({"choices": [{"message": {"content": "ready"}, "finish_reason": "stop"}]})
+
+    def logins(self):
+        return [x for x in self.sent if x[0] == "login"]
+
+    def tokens(self):
+        return [x[2] for x in self.sent if x[0] == "model"]
+
+    def test_a_fixed_key_goes_as_before_and_nobody_logs_in(self):
+        llm.models(Settings(llm_url=self.MODEL, llm_model="gpt-5.4", llm_api_key="fixed-key"))
+        llm.models(Settings(llm_url=self.MODEL, llm_model="gpt-5.4"))
+        self.assertEqual((self.tokens(), self.logins(), self.notes), (["fixed-key", ""], [], []))
+
+    def test_it_logs_in_once_and_sends_the_token_with_every_call(self):
+        s = Settings(**self.S)
+        self.assertEqual(llm.models(s), ["gpt-5.4"])
+        message, _ = llm.chat(s, [{"role": "user", "content": "Say ready."}])
+        self.assertEqual(message["content"], "ready")
+        (_, form, kind, _), = self.logins()
+        self.assertEqual(form, {"grant_type": "client_credentials", "scope": "models:use",
+                                "client_id": "tracer-client", "client_secret": "s3cr3t-value"})
+        self.assertEqual(kind, "application/x-www-form-urlencoded")
+        self.assertEqual(self.tokens(), ["token-1", "token-1"])
+        self.assertEqual(self.notes, ["Logged in for the model and got a new access token, good for 60 minutes."])
+
+    def test_no_scope_is_sent_when_none_is_set(self):
+        llm.models(Settings(**{**self.S, "llm_token_scope": ""}))
+        self.assertNotIn("scope", self.logins()[0][1])
+
+    def test_it_logs_in_again_a_minute_before_the_token_ends(self):
+        s = Settings(**self.S)
+        for after, want in ((0, "token-1"), (3530, "token-1"), (3541, "token-2"), (3600, "token-2")):
+            self.now = 1000.0 + after
+            llm.models(s)
+            self.assertEqual(self.tokens()[-1], want, after)
+
+    def test_a_short_token_is_used_for_half_its_life(self):
+        self.lasts = 60
+        s = Settings(**self.S)
+        for after, want in ((0, "token-1"), (29, "token-1"), (31, "token-2")):
+            self.now = 1000.0 + after
+            llm.models(s)
+            self.assertEqual(self.tokens()[-1], want, after)
+        self.assertIn("good for 60 seconds.", self.notes[0])
+
+    def test_a_token_the_model_refuses_is_replaced_and_the_same_call_sent_again(self):
+        self.lasts = 0   # this login server does not say how long a token lasts
+        s = Settings(**self.S)
+        for self.code in (401, 403):
+            llm._tokens.clear()
+            del self.sent[:], self.notes[:]
+            first, self.refused = f"token-{self.given + 1}", lambda token: False
+            llm.models(s)
+            self.now += 86400 * 30   # never replaced by the clock: nobody said when it ends
+            llm.models(s)
+            self.assertEqual(len(self.logins()), 1)
+            self.refused = lambda token: token == first
+            self.assertEqual(llm.models(s), ["gpt-5.4"])
+            self.assertEqual(self.tokens(), [first, first, first, f"token-{self.given}"])
+            self.assertEqual(len(self.logins()), 2)
+            self.assertIn("the login server does not say for how long.", self.notes[0])
+            llm.models(s)
+            self.assertEqual((len(self.logins()), self.tokens()[-1]), (2, f"token-{self.given}"))   # the new one is kept
+
+    def test_a_fresh_token_refused_is_said_and_not_tried_for_ever(self):
+        self.refused, self.code = lambda token: True, 403
+        with self.assertRaises(llm.LLMError) as e:
+            llm.models(Settings(**self.S))
+        self.assertEqual((e.exception.code, len(self.logins()), self.tokens()), (403, 2, ["token-1", "token-2"]))
+        self.assertIn("refused a fresh access token (HTTP 403)", str(e.exception))
+        self.assertIn("llm-token-scope (models:use)", str(e.exception))
+        self.assertIn("not valid any more", str(e.exception))
+        self.assertNotIn("LLM_API_KEY", str(e.exception))
+
+    def test_any_other_answer_from_the_model_brings_no_new_login(self):
+        self.refused, self.code = lambda token: True, 404
+        with self.assertRaises(llm.LLMError):
+            llm.models(Settings(**self.S))
+        self.assertEqual((len(self.logins()), self.tokens()), (1, ["token-1"]))
+
+    def test_two_calls_refused_with_the_same_token_make_one_login(self):
+        s = Settings(**self.S)
+        old = llm._token(s)
+        self.assertEqual([llm._token(s, refused=old), llm._token(s, refused=old)], ["token-2", "token-2"])
+        self.assertEqual(len(self.logins()), 2)
+
+    def test_many_calls_at_once_make_one_login(self):
+        s, got = Settings(**self.S), []
+        workers = [threading.Thread(target=lambda: got.append(llm.models(s))) for _ in range(8)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual((len(got), len(self.logins()), set(self.tokens())), (8, 1, {"token-1"}))
+
+    def test_a_missing_id_or_secret_is_said_before_anything_is_sent(self):
+        for gone in ("llm_client_id", "llm_client_secret"):
+            with self.assertRaises(llm.LLMError) as e:
+                llm.models(Settings(**{**self.S, gone: ""}))
+            self.assertIn("LLM_CLIENT_ID or LLM_CLIENT_SECRET is missing in .env", str(e.exception))
+        self.assertEqual(self.sent, [])
+
+    def test_a_refused_login_names_what_to_check_and_never_the_secret(self):
+        self.login_says = [(401, {"error": "invalid_client", "error_description": "Client authentication failed"})]
+        with self.assertRaises(llm.LLMError) as e:
+            llm.models(Settings(**self.S))
+        said = str(e.exception)
+        for part in ("refused (HTTP 401)", self.LOGIN, "LLM_CLIENT_ID", "LLM_CLIENT_SECRET", "llm-token-scope (models:use)",
+                     "invalid_client Client authentication failed"):
+            self.assertIn(part, said)
+        self.assertNotIn("s3cr3t-value", said)
+        self.assertNotIsInstance(e.exception, llm.Busy)
+        self.assertEqual((self.tokens(), self.notes), ([], []))   # the model server was never asked
+
+    def test_a_login_server_in_trouble_is_waited_out(self):
+        self.login_says = [(503, {"error": "temporarily_unavailable"})]
+        waits = []
+        message, _ = llm.chat(Settings(**self.S), [{"role": "user", "content": "Say ready."}],
+                              on_wait=waits.append, sleep=lambda n: None)
+        self.assertEqual((message["content"], len(waits), len(self.logins())), ("ready", 1, 2))
+        self.assertIn("The login server for the model had a problem (HTTP 503).", waits[0])
+
+    def test_a_login_reply_without_a_token_names_its_fields_and_not_what_is_in_them(self):
+        self.login_says = [(200, {"id_token": "kept-out-of-sight", "why": "wrong grant"})]
+        with self.assertRaises(llm.LLMError) as e:
+            llm.models(Settings(**self.S))
+        self.assertIn("answered without an access_token. It sent: id_token, why.", str(e.exception))
+        self.assertNotIn("kept-out-of-sight", str(e.exception))
+        self.assertEqual(self.tokens(), [])
+
+    def test_a_login_address_that_is_a_web_page_is_said(self):
+        self.login_says = [(200, b"<html>Sign in</html>")]
+        with self.assertRaises(llm.LLMError) as e:
+            llm.models(Settings(**self.S))
+        self.assertIn("did not answer with JSON. Is llm-token-url the token address?", str(e.exception))
+        self.login_says = [(404, {"error": "no such page"})]
+        with self.assertRaises(llm.LLMError) as e:
+            llm.models(Settings(**self.S))
+        self.assertIn(f"Not found (HTTP 404) at the login address {self.LOGIN}. Check llm-token-url.", str(e.exception))
+        self.assertNotIn("LLM_CLIENT_ID", str(e.exception))
+
+    def test_the_learn_model_on_another_server_gets_neither_the_login_nor_the_token(self):
+        other = config.for_learning(Settings(**self.S, learn_llm_url="http://vllm.example/v1", learn_llm_model="nemotron"))
+        llm.models(other)
+        self.assertEqual(self.sent, [("model", "http://vllm.example/v1/models", "")])
+        same = config.for_learning(Settings(**self.S, learn_llm_model="gpt-5.4-mini"))
+        self.assertEqual((same.llm_url, same.llm_token_url), (self.MODEL, self.LOGIN))
+
+    def test_the_id_and_secret_are_never_in_a_printout_of_the_settings(self):
+        shown = repr(Settings(**self.S))
+        self.assertNotIn("s3cr3t-value", shown)
+        self.assertNotIn("tracer-client", shown)
+
+    def test_the_login_server_certificate_follows_the_same_setting_as_the_model_server(self):
+        llm.models(Settings(**self.S, llm_verify_tls=True))
+        self.assertEqual(self.logins()[0][3].verify_mode, ssl.CERT_REQUIRED)
+        llm._tokens.clear()
+        llm.models(Settings(**{**self.S, "llm_url": "http://vllm.example/v1"}))   # a plain model address, an https login
+        self.assertEqual(self.logins()[1][3].verify_mode, ssl.CERT_NONE)
+
+    def test_the_settings_come_from_compose_and_env(self):
+        env = {"LLM_TOKEN_URL": self.LOGIN, "LLM_TOKEN_SCOPE": "models:use",
+               "LLM_CLIENT_ID": "tracer-client", "LLM_CLIENT_SECRET": "s3cr3t-value"}
+        with mock.patch.dict(os.environ, env):
+            s = config.load()
+        self.assertEqual((s.llm_token_url, s.llm_token_scope, s.llm_client_id, s.llm_client_secret), tuple(env.values()))
+        with mock.patch.dict(os.environ):
+            for name in env:
+                os.environ.pop(name, None)
+            self.assertEqual(config.load().llm_token_url, "")   # the default: no login
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compose.example.yaml"), encoding="utf-8") as f:
+            example = f.read()
+        for line in ('llm-token-url:   &llm-token-url ""', 'llm-token-scope: &llm-token-scope ""',
+                     "LLM_TOKEN_URL: *llm-token-url", "LLM_TOKEN_SCOPE: *llm-token-scope"):
+            self.assertIn(line, example)
+
+    def test_check_shows_the_login_and_how_long_a_token_lasts(self):
+        out = io.StringIO()
+        with mock.patch.object(llm, "chat", lambda *a, **k: ({"tool_calls": [{"overview": True}]}, "tool_calls")), \
+                redirect_stdout(out):
+            cli.check(Settings(**self.S))
+        self.assertIn(f"[ok] Model login: {self.LOGIN} (the token is good for 60 minutes)", out.getvalue())
+        self.assertIn("[ok] Model server", out.getvalue())
+        self.assertNotIn("token-1", out.getvalue())
+
+    def test_check_says_when_the_login_server_does_not_tell_how_long(self):
+        self.lasts = 0
+        out = io.StringIO()
+        with mock.patch.object(llm, "chat", lambda *a, **k: ({"tool_calls": [{"overview": True}]}, "tool_calls")), \
+                redirect_stdout(out):
+            cli.check(Settings(**self.S))
+        self.assertIn(f"[ok] Model login: {self.LOGIN} (it does not say how long the token lasts)", out.getvalue())
+
+    def test_check_stops_at_a_login_that_fails(self):
+        self.login_says = [(401, {"error": "invalid_client"})]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.check(Settings(**self.S)), 1)
+        self.assertIn("[FAIL] Model login: The login server for the model refused (HTTP 401)", out.getvalue())
+        self.assertNotIn("Model server", out.getvalue())
+
+    def test_every_command_but_check_writes_each_login_to_the_days_log(self):
+        folder = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {"LOG_DIR": folder}), mock.patch.object(cli.sys, "argv", ["ts", "tools"]), \
+                mock.patch.object(cli, "Toolbox", lambda s: None), mock.patch.object(cli, "list_tools", lambda box: None):
+            self.assertEqual(cli.main(), 0)
+        llm.models(Settings(**self.S))
+        (name,) = os.listdir(folder)
+        with open(os.path.join(folder, name), encoding="utf-8") as f:
+            self.assertIn("Logged in for the model and got a new access token, good for 60 minutes.", f.read())
+
+
 class KubectlWarnings(unittest.TestCase):
     """kubectl writes version-skew warnings to stderr, after its JSON."""
 
@@ -2330,9 +2590,10 @@ class Page(unittest.TestCase):
             for _ in range(3):
                 self.site.health.round()
         state = self.site.health.state()
-        self.assertEqual([(p["text"], p["known"]) for p in state["problems"]], [("host: disk /data 96% used", True)])
-        self.assertEqual([(e["kind"], e["text"]) for e in state["events"]], [("ok", "docker: web: Exited (1)"), ("new", "docker: web: Exited (1)")])
-        self.assertEqual(len(web.Health(self.s, lambda line: None).events), 2)  # kept across a restart
+        self.assertEqual([(p["text"], p["known"], p["early"]) for p in state["problems"]], [("host: disk /data 96% used", False, True)])
+        self.assertEqual([(e["kind"], e["text"]) for e in state["events"]],   # the one that was there at the start is said at the second look
+                         [("ok", "docker: web: Exited (1)"), ("new", "docker: web: Exited (1)"), ("new", "host: disk /data 96% used")])
+        self.assertEqual(len(web.Health(self.s, lambda line: None).events), 3)  # kept across a restart
 
     def test_timeline_merges_changes_and_problems_newest_first(self):
         now = int(__import__("time").time())
@@ -2469,18 +2730,166 @@ class Auto(unittest.TestCase):
     def test_a_new_problem_is_linked_and_queued_within_the_hourly_limit(self):
         now = int(__import__("time").time())
         changes = [{"time": now - 120, "after": now - 400, "where": "Docker", "text": "container relay: image relay:4 -> relay:5"}]
+        self.site.health.before = {"old": {"state": "done", "id": "t" * 16, "cause": "the disk"}}   # the record: open, and traced, before the restart
         with mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: changes):
             self.rounds({"old": "docker: db: Exited"},
                         {"old": "docker: db: Exited", "a": "docker: relay: unhealthy", "b": "docker: web: Exited",
                          "c": "docker: cache: Exited"})
         got = {p["text"]: p for p in self.site.health.state()["problems"]}
-        self.assertIsNone(got["docker: db: Exited"]["trace"])                       # open before the page started
+        self.assertEqual(got["docker: db: Exited"]["trace"]["state"], "done")       # traced before the restart: not traced again
+        self.assertTrue(got["docker: db: Exited"]["known"])
         self.assertEqual(got["docker: relay: unhealthy"]["link"]["strength"], "linked")
         self.assertEqual(got["docker: web: Exited"]["link"]["strength"], "maybe")
         states = sorted(p["trace"]["state"] for t, p in got.items() if t != "docker: db: Exited")
-        self.assertEqual(states, ["limit", "waiting", "waiting"])                   # 2 an hour
-        self.assertEqual(self.site.health.auto.waiting.qsize(), 2)
+        self.assertEqual(states, ["waiting", "waiting", "waiting"])                 # they came together on one host:
+        self.assertEqual(self.site.health.auto.waiting.qsize(), 1)                  # one trace between them
         self.assertTrue(any("started 2 min after: container relay" in line for line in self.logged))
+        job = self.site.health.auto.waiting.get()
+        self.assertEqual((job["keys"], len(job["problem"]["texts"])), (["a", "b", "c"], 3))
+        self.assertEqual(job["problem"]["link"]["strength"], "linked")              # the change that names one of them goes with it
+
+    def kube(self, *names):
+        return {f"KUBERNETES {n}|pod|x": f"kubernetes {n}: pod shop/web: CrashLoopBackOff" for n in names}
+
+    def test_the_hourly_limit_counts_traces_not_problems(self):
+        quiet = (mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: []))
+        many = {f"vks sup team-a/prod|machine {n}": f"VKS cluster team-a/prod: machine prod-{n}: Failed" for n in range(34)}
+        with quiet[0], quiet[1]:
+            self.rounds({}, {**many, **self.kube("prod1")}, {**many, **self.kube("prod1", "dev1")})
+        got = self.site.health.state()["problems"]
+        by = lambda lane: sorted({p["trace"]["state"] for p in got if p["lane"] == lane})
+        self.assertEqual((by("sup"), by("prod1"), by("dev1")), (["waiting"], ["waiting"], ["limit"]))   # 2 an hour: two clusters' worth
+        self.assertEqual(self.site.health.auto.waiting.qsize(), 2)                  # 36 problems, two traces
+        self.assertTrue(any(line.startswith("Did not auto-trace kubernetes dev1: pod shop/web: CrashLoopBackOff: 2 were already started")
+                            for line in self.logged))
+
+    def test_what_follows_on_a_cluster_joins_the_trace_that_has_not_started(self):
+        quiet = (mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: []))
+        first = {"vks sup a|m1": "VKS cluster a: machine m1: Failed"}
+        later = {**first, "vks sup a|m2": "VKS cluster a: machine m2: Failed", "vks sup a|m3": "VKS cluster a: machine m3: Failed"}
+        auto = self.site.health.auto
+        with quiet[0], quiet[1]:
+            self.rounds({}, first, later)                                # they trickle in while the trace waits for its turn
+            self.assertEqual((auto.waiting.qsize(), len(auto.started)), (1, 1))   # still one trace, and one of the hour's
+            job = auto.waiting.get()
+            self.assertEqual(len(job["keys"]), 3)
+            asked = auto.question(job["problem"])
+            self.assertIn("The watch found 3 new problems at once at ", asked)
+            for text in later.values():
+                self.assertIn("- " + text, asked)
+            self.assertIn("They came together, so look first for what they have in common", asked)
+            auto.queued.clear()                                          # as _work does when a trace starts
+            self.rounds({**later, "vks sup a|m4": "VKS cluster a: machine m4: Failed"})
+            self.assertEqual(auto.waiting.qsize(), 1)                    # once it has started, what follows is a trace of its own
+        long = auto.question({"text": "p0", "since": 1000, "lane": "sup", "texts": {str(n): f"p{n}" for n in range(40)}})
+        self.assertIn("- p14" + chr(10) + "and 25 more like them.", long)
+        self.assertNotIn("- p15", long)
+
+    def test_one_trace_marks_every_problem_it_was_for(self):
+        texts = {"a": "VKS cluster a: machine m1: Failed", "b": "VKS cluster a: machine m2: Failed"}
+        for k, text in texts.items():
+            self.site.health.open[k] = {"text": text, "since": 1000, "lane": self.here, "known": False}
+
+        def ask(chat, question, host):
+            chat.text("Cause: the datastore under both machines is full." + chr(10) + "Fix: free space on it.")
+        with mock.patch.object(web.Chat, "ask", ask):
+            self.site.health.auto.run(["a", "b"], {"text": texts["a"], "since": 1000, "lane": self.here, "texts": texts})
+        got = self.site.health.state()["problems"]
+        self.assertEqual({p["trace"]["cause"] for p in got}, {"the datastore under both machines is full."})
+        self.assertEqual(len({p["trace"]["id"] for p in got}), 1)        # one trace, opened from either
+        said = [e for e in self.site.health.events if e["kind"] == "traced"]
+        self.assertEqual(sorted((e["key"], e["text"].split(": likely")[0]) for e in said), sorted(texts.items()))
+        self.assertEqual(autotrace.listing(self.s)[0]["problem"], texts["a"] + " (and 1 more at the same time)")
+        self.assertTrue(any("Auto-traced VKS cluster a: machine m1: Failed (and 1 more at the same time)" in line for line in self.logged))
+
+    def test_a_side_step_that_fails_or_is_slow_never_stops_the_trace(self):
+        """Looking for the change before a problem snapshots every cluster: with a platform fault that can fail or take minutes."""
+        def broken(self, fresh, now):
+            raise KeyError("machine")
+        with mock.patch.object(web.Health, "_link", broken):
+            self.rounds({}, {"a": "docker: relay: unhealthy"})
+        got = self.site.health.state()["problems"][0]
+        self.assertEqual((got["trace"], got["link"]), ({"state": "waiting"}, None))
+        self.assertEqual([e["kind"] for e in self.site.health.events], ["new"])   # and the record has it
+        self.assertTrue(any(line.startswith("Could not look for a change before 1 new problem(s): ") for line in self.logged))
+        release = threading.Event()
+
+        def slow(self, fresh, now):
+            release.wait(5)
+            return {}
+        with mock.patch.object(web.Health, "_link", slow), mock.patch.object(autotrace, "LINK_WAIT", 0.05):
+            self.rounds({"a": "docker: relay: unhealthy", "b": "docker: web: Exited"},
+                        {"a": "docker: relay: unhealthy", "b": "docker: web: Exited", "c": "docker: cache: Exited"})
+            release.set()
+        states = {p["text"]: p["trace"]["state"] for p in self.site.health.state()["problems"]}
+        self.assertEqual(set(states.values()), {"waiting"})              # nothing waited for the search
+        self.assertTrue(any("took over 0.05 s: they are traced without it" in line for line in self.logged))
+
+    def test_a_problem_a_failed_round_left_without_a_trace_gets_one_at_the_next(self):
+        self.rounds({})
+        self.site.health.open["a"] = {"text": "docker: relay: unhealthy", "since": 1000, "known": False, "lane": self.here}   # seen, then the round broke
+        with mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: []):
+            self.rounds({"a": "docker: relay: unhealthy"})
+        self.assertEqual(self.site.health.state()["problems"][0]["trace"], {"state": "waiting"})
+
+    def restart(self):
+        """The hub's container starts again: a new watch, reading the same record."""
+        with mock.patch.object(web.AutoTrace, "_work", lambda self: None):
+            self.site = web.Site(self.s, self.logged.append)
+
+    def test_what_is_wrong_when_the_watch_starts_is_traced_unless_the_record_knew_it(self):
+        """On prod the hub was restarted while a vCenter fault was open: every problem showed, and none was traced."""
+        quiet = lambda: (mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: []))
+        k, text = "KUBERNETES prod1|node|n2", "kubernetes prod1: node n2: NotReady"
+        with quiet()[0], quiet()[1]:
+            self.rounds({k: text})                                       # the first look after a start
+            got = self.site.health.state()["problems"][0]
+            self.assertEqual((got["known"], got["early"], got["trace"]), (False, True, None))   # not yet: it may be the start-up
+            self.assertEqual((self.site.health.auto.waiting.qsize(), self.site.health.events), (0, []))
+            self.rounds({k: text})                                       # still there at the second look: news, and traced
+            got = self.site.health.state()["problems"][0]
+            self.assertEqual((got["known"], got["early"], got["trace"]), (False, True, {"state": "waiting"}))
+            self.assertIsNone(got["link"])                               # when it began is not known: no change is tied to it
+            self.assertEqual([(e["kind"], e["key"]) for e in self.site.health.events], [("new", k)])
+            self.assertIn("When the watch started this was already wrong: " + text, self.logged)
+            asked = self.site.health.auto.question({**got, "since": 1000})
+            self.assertIn("this was already wrong on prod1", asked)
+            self.assertIn("When it began is not known: find that out first", asked)
+            self.site.health.note({"time": int(time.time()), "kind": "traced", "lane": "prod1", "id": "abcdefgh12345678", "key": k,
+                                   "text": text + ": likely the node's VM was powered off"})
+            self.restart()                                               # again, with the same problem still open
+            self.rounds({k: text}, {k: text})
+            got = self.site.health.state()["problems"][0]
+            self.assertTrue(got["known"])                                # the record knew it: shown, not traced a second time
+            self.assertEqual(got["trace"], {"state": "done", "id": "abcdefgh12345678", "cause": "the node's VM was powered off"})
+            self.assertEqual(self.site.health.auto.waiting.qsize(), 0)
+            self.rounds({})                                              # it clears, and later comes back: that is new again
+            self.restart()
+            self.rounds({k: text}, {k: text})
+            self.assertEqual(self.site.health.state()["problems"][0]["trace"], {"state": "waiting"})
+            said = len(self.site.health.events)
+            self.restart()                                               # restarted before that trace ended: it is traced after all
+            self.rounds({k: text}, {k: text})
+            self.assertEqual(self.site.health.state()["problems"][0]["trace"], {"state": "waiting"})
+            self.assertEqual(len(self.site.health.events), said)         # and the record does not say "new" a second time
+
+    def test_no_change_is_tied_to_a_problem_whose_start_is_not_known(self):
+        now = int(time.time())
+        changes = [{"time": now - 120, "after": now - 400, "where": "Docker", "text": "container relay: image relay:4 -> relay:5"}]
+        with mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: changes):
+            self.rounds({"a": "docker: relay: unhealthy"}, {"a": "docker: relay: unhealthy"})   # there at the start: for how long is not known
+            got = self.site.health.state()["problems"][0]
+            self.assertEqual((got["early"], got["link"], got["trace"]), (True, None, {"state": "waiting"}))
+            self.assertFalse(any("started 2 min after" in line for line in self.logged))
+            self.rounds({"a": "docker: relay: unhealthy", "b": "docker: relay: Exited (1)"})   # one that appears later is tied to it
+            later = [p for p in self.site.health.state()["problems"] if p["text"] == "docker: relay: Exited (1)"][0]
+            self.assertEqual((later["early"], later["link"]["strength"]), (False, "linked"))
+
+    def test_what_a_start_up_brings_and_takes_away_is_never_said(self):
+        with mock.patch.object(history, "record", lambda box: None), mock.patch.object(history, "events", lambda s, since: []):
+            self.rounds({"KUBERNETES prod1|unreachable": "kubernetes prod1: not reachable: connection refused"}, {})
+        self.assertEqual((self.site.health.state()["problems"], self.site.health.events), ([], []))   # no "new", no "ok again", no trace
+        self.assertEqual(self.site.health.auto.waiting.qsize(), 0)
 
     def test_a_new_login_brings_problems_that_are_shown_not_traced(self):
         box = self.site.health.box

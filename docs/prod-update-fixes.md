@@ -29,6 +29,10 @@ What you get after this:
 - The watch looks every 20 s (was 60) and the page reads it
   every 10 s (was 30): a problem shows or clears in about
   half a minute.
+- The model may be one that wants a login first (GPT-5.4 since
+  2026-12-06): Tracer asks for its own access token with a client
+  id and secret, and asks again before the token ends. See
+  `model-login.md`.
 - The Map has two lanes, hosts and Kubernetes, each in its own
   colour, and a cluster shows once: one card under its
   Supervisor and vSphere namespace.
@@ -68,7 +72,7 @@ git log --oneline -1
 
 ### B. Files are copied by hand
 
-Copy these 14 files into `src/troubleshooter/`:
+Copy these 15 files into `src/troubleshooter/`:
 
 ```
 remedy.py      (new)
@@ -79,6 +83,7 @@ config.py
 engine.py
 hosts.py
 launcher.py
+llm.py
 run.py
 tools.py
 watch.py
@@ -92,11 +97,11 @@ On dev, to gather them in one folder first (optional):
 ```
 cd /apps2/troubleshooter
 mkdir -p dist/to-prod
-cp src/troubleshooter/{remedy,autotrace,cases,cli,config,engine,hosts,launcher,run,tools,watch,web,webpage}.py src/troubleshooter/help.txt dist/to-prod/
+cp src/troubleshooter/{remedy,autotrace,cases,cli,config,engine,hosts,launcher,llm,run,tools,watch,web,webpage}.py src/troubleshooter/help.txt dist/to-prod/
 ls dist/to-prod | wc -l
 ```
 
-The last line should print 14.
+The last line should print 15.
 
 
 ## Step 3. Check the copy
@@ -110,20 +115,21 @@ LC_ALL=C sh -c 'cat src/troubleshooter/*.py src/troubleshooter/help.txt | sha256
 It should print:
 
 ```
-c7323f4c6d58
+6b07a3175334
 ```
 
-- It covers all 20 `.py` files and `help.txt`, not only the 14.
+- It covers all 20 `.py` files and `help.txt`, not only the 15.
 - The same command on dev, in `/apps2/troubleshooter`, prints the
   value to expect. If anything in `src/` changed on dev after
-  2026-11-28, use what dev prints, not the value above.
+  2026-12-07, use what dev prints, not the value above.
 - If prod differs: a file is missing or old. Copy all 20 `.py`
   files and `help.txt` again.
 
 
 ## Step 4. Edit `compose.yaml`
 
-Tracer's own `compose.yaml`, in the Tracer folder. Two pastes.
+Tracer's own `compose.yaml`, in the Tracer folder. Two pastes,
+and a third only for a model that wants a login.
 
 Rule: each line of paste B needs its line of paste A. With one
 missing, compose will not start.
@@ -184,6 +190,15 @@ spaces at the start of each line.
       EDIT_DIRS: *edit-dirs
       EDIT_CODE: *edit-code
 ```
+
+### Paste C: only for a model that wants a login (GPT-5.4)
+
+Skip this where the model takes a fixed key, or none (vLLM).
+
+Two lines inside the model's block, two under `environment:` and
+two in `.env`. The lines, why they sit inside the block, and what
+`./ts check` shows afterwards are in `model-login.md`, steps 2
+and 3.
 
 ### Check the file before restarting
 

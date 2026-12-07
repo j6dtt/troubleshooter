@@ -841,8 +841,21 @@ logs and state, past cases, then Cause: and Fix:. On a hub with
 web-approvers set it may also prepare one fix for a person to
 approve on the page; the trace never runs it. It uses the
 learn model when one is set. At most auto-trace-per-hour (default
-10); auto-trace "off" stops it. Problems already open when the
-container starts are not traced.
+10); auto-trace "off" stops it.
+
+Problems that appear together on one host or cluster get one
+trace between them: a platform fault that raises 30 problems on
+a cluster is one event, and its common cause is what the trace
+looks for. Each of them then shows that trace. What follows on
+that host or cluster while its trace still waits joins it. The
+hourly limit counts traces, not problems.
+
+After a restart: a problem that was traced already is shown with
+that trace, and not traced again. Any other open problem is
+traced once it is still there at the second look: one that is
+new to Tracer, even if it began before the restart, and one
+whose trace the restart cut off or the hourly limit kept back.
+Its line says "already there when the watch started".
 
 Each trace is saved in logs/traces/<host>/ (the newest 200, at
 most 20 MB a host), so a restart keeps them. Read them:
@@ -938,6 +951,10 @@ In the block at the top of compose.yaml. After a change, run
 docker compose up -d. Secrets go in .env.
 
   llm-url, llm-model   the model server, usually ending in /v1
+  llm-token-url        only for a model server that wants a login
+                       first: the address that hands out the
+                       access token. Empty = no login.
+  llm-token-scope      the scope that login asks for, if any
   llm-verify-tls       check the model server's certificate: true/false
   llm-ca-file          private CA for that check, e.g. /certs/ca.pem
   llm-reasoning        thinking: off, low, high, or empty
@@ -978,6 +995,12 @@ docker compose up -d. Secrets go in .env.
   web-port             port of the web page (9001)
 
   LLM_API_KEY in .env  the model's key; empty for vLLM
+  LLM_CLIENT_ID,       in .env: the id and secret for
+  LLM_CLIENT_SECRET    llm-token-url. Tracer logs in with them,
+                       keeps the token in memory, and logs in
+                       again before the token ends or when the
+                       model server refuses it. Each login is a
+                       line in the day's log.
   LEARN_LLM_API_KEY    in .env: the learn model's key, if its
                        server needs one. The chat's key is never
                        sent to another server.
@@ -991,6 +1014,14 @@ WHEN SOMETHING IS WRONG
       Check llm-url in compose.yaml.
   The model server refused access
       Check LLM_API_KEY in .env, then docker compose up -d.
+  The login server for the model refused
+      Check LLM_CLIENT_ID and LLM_CLIENT_SECRET in .env, and
+      llm-token-url and llm-token-scope in compose.yaml, then
+      docker compose up -d. ./ts check shows the login on its
+      own line, with how long a token lasts.
+  The model server refused a fresh access token
+      The login works, but this client may not use the model.
+      Check llm-token-scope, or ask whoever gave you the client id.
   Not found (HTTP 404)
       Check llm-url and llm-model.
   The model server's certificate failed the check

@@ -2,14 +2,24 @@
 import json
 import re
 import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import anonymize
 from .redact import mask, strip_control
 
 _THINK = re.compile(r"<think>.*?(</think>|\Z)", re.S)
+EARLY = 60       # log in again this long before an access token's stated end
+LOGIN_WAIT = 30  # the login server gets this long to answer
+_tokens = {}     # (token address, client id) -> (token, good until, seconds it lasts); 0 = the login server did not say
+_login = threading.Lock()
+
+
+def note(text):
+    """One plain line for the day's log. The command line points this at the log file."""
 
 
 class LLMError(Exception):
@@ -62,9 +72,9 @@ def strip_think(text):
     return text.strip()
 
 
-def _ssl_context(s):
-    """The llm-verify-tls setting decides whether the model server's certificate is checked."""
-    if not s.llm_url.startswith("https"):
+def _ssl_context(s, url=None):
+    """The llm-verify-tls setting decides whether the model server's certificate is checked (and its login's)."""
+    if not (url or s.llm_url).startswith("https"):
         return None
     if not s.llm_verify_tls:
         return ssl._create_unverified_context()
@@ -74,10 +84,92 @@ def _ssl_context(s):
         raise LLMError(f"Cannot use the CA file {s.llm_ca_file}: {e}") from None
 
 
+def _unreachable(e, s, who="model server", where=None, wait=None):
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return LLMError(f"The {who}'s certificate failed the check: {reason.verify_message}. "
+                        "Set llm-ca-file to its CA, or llm-verify-tls to false.")
+    if isinstance(reason, TimeoutError):
+        return Busy(f"The {who} gave no reply within {wait or s.llm_timeout} seconds.")
+    return LLMError(f"Cannot reach the {who} at {where or s.llm_url}: {reason}")
+
+
+def _lasts(seconds):
+    return f"{seconds // 60} minutes" if seconds >= 120 else f"{seconds} seconds"
+
+
+def _token(s, refused=None):
+    """The access token of a model server that wants a login first (llm-token-url): OAuth client credentials.
+
+    Kept in memory only, one per process. A token that says how long it lasts is replaced a minute before
+    its end; one that does not is used until the model server refuses it (refused: the token it would not take).
+    """
+    who, url = (s.llm_token_url, s.llm_client_id), s.llm_token_url
+    with _login:  # one login at a time: the others wait for it and use its token
+        token, until, _ = _tokens.get(who, ("", 0, 0))
+        if token and token != refused and (not until or time.time() < until):
+            return token
+        if not (s.llm_client_id and s.llm_client_secret):
+            raise LLMError("llm-token-url is set, but LLM_CLIENT_ID or LLM_CLIENT_SECRET is missing in .env.")
+        form = {"grant_type": "client_credentials", "client_id": s.llm_client_id, "client_secret": s.llm_client_secret}
+        if s.llm_token_scope:
+            form["scope"] = s.llm_token_scope
+        req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode(), headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+        wait = min(s.llm_timeout, LOGIN_WAIT)
+        try:
+            with urllib.request.urlopen(req, timeout=wait, context=_ssl_context(s, url)) as r:
+                reply = json.loads(r.read(200_000))
+        except urllib.error.HTTPError as e:
+            said = _reason(e.read(2000).decode("utf-8", "replace"))
+            if e.code in (429, 500, 502, 503, 504):
+                raise Busy(f"The login server for the model had a problem (HTTP {e.code}).", e.headers.get("Retry-After")) from None
+            if e.code == 404:
+                raise LLMError(f"Not found (HTTP 404) at the login address {url}. Check llm-token-url. Server said: {said}") from None
+            raise LLMError(f"The login server for the model refused (HTTP {e.code}) at {url}. Check LLM_CLIENT_ID and "
+                           f"LLM_CLIENT_SECRET in .env, and llm-token-scope ({s.llm_token_scope or 'empty'}). "
+                           f"Server said: {said}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise _unreachable(e, s, "login server for the model", url, wait) from None
+        except ValueError:
+            raise LLMError(f"The login server at {url} did not answer with JSON. Is llm-token-url the token address?") from None
+        token = reply.get("access_token") if isinstance(reply, dict) else None
+        if not token or not isinstance(token, str):
+            sent = ", ".join(sorted(map(str, reply)))[:200] if isinstance(reply, dict) and reply else "nothing of use"
+            raise LLMError(f"The login server at {url} answered without an access_token. It sent: {sent}.")
+        try:
+            lasts = max(0, int(float(reply.get("expires_in") or 0)))
+        except (TypeError, ValueError):
+            lasts = 0
+        _tokens[who] = (token, time.time() + lasts - min(EARLY, lasts // 2) if lasts else 0, lasts)
+        note("Logged in for the model and got a new access token, "
+             + (f"good for {_lasts(lasts)}." if lasts else "the login server does not say for how long."))
+        return token
+
+
+def login(s):
+    """Log in now, for ./ts check. Returns how many seconds the token lasts; 0 when the login server does not say."""
+    _token(s)
+    return _tokens[(s.llm_token_url, s.llm_client_id)][2]
+
+
 def _request(s, path, body=None):
+    if not s.llm_token_url:
+        return _send(s, path, body, s.llm_api_key)
+    token = _token(s)
+    try:
+        return _send(s, path, body, token)
+    except LLMError as e:
+        if e.code not in (401, 403):
+            raise
+    # The token ran out or was withdrawn. Log in once more and send the same call again.
+    return _send(s, path, body, _token(s, refused=token))
+
+
+def _send(s, path, body, key):
     headers = {"Content-Type": "application/json"}
-    if s.llm_api_key:
-        headers["Authorization"] = f"Bearer {s.llm_api_key}"
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(s.llm_url + path, data=data, headers=headers)
     try:
@@ -91,20 +183,17 @@ def _request(s, path, body=None):
         err.code = e.code
         raise err from None
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        reason = getattr(e, "reason", e)
-        if isinstance(reason, ssl.SSLCertVerificationError):
-            raise LLMError(f"The model server's certificate failed the check: {reason.verify_message}. "
-                           "Set llm-ca-file to its CA, or llm-verify-tls to false.") from None
-        if isinstance(reason, TimeoutError):
-            raise Busy(f"The model server gave no reply within {s.llm_timeout} seconds.") from None
-        raise LLMError(f"Cannot reach the model server at {s.llm_url}: {reason}") from None
+        raise _unreachable(e, s) from None
 
 
 def _reason(detail):
     """The server's own words: they usually say exactly what is wrong."""
     try:
-        err = json.loads(detail).get("error")
-        text = err.get("message") if isinstance(err, dict) else err
+        said = json.loads(detail)
+        err = said.get("error")
+        # A login server says {"error": "invalid_client", "error_description": "..."}.
+        text = err.get("message") if isinstance(err, dict) else " ".join(
+            str(x) for x in (err, said.get("error_description")) if x)
     except (ValueError, AttributeError):
         text = None
     text = re.sub(r"\s+", " ", strip_control(str(text or detail))).strip()
@@ -113,6 +202,9 @@ def _reason(detail):
 
 def _explain(code, detail, s, path=""):
     said = _reason(detail)
+    if code in (401, 403) and s.llm_token_url:
+        return (f"The model server refused a fresh access token (HTTP {code}). Check that this client may use the "
+                f"model, and llm-token-scope ({s.llm_token_scope or 'empty'}). Server said: {said}")
     if code in (401, 403):
         return f"The model server refused access (HTTP {code}). Check LLM_API_KEY in .env. Server said: {said}"
     if code == 404:

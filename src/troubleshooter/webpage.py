@@ -1618,7 +1618,8 @@ JS = r'''"use strict";
       top.appendChild(el("span", "pm", "\u25b2"));
       top.appendChild(el("span", "", p.text));
       row.appendChild(top);
-      row.appendChild(el("div", "psub muted", (p.lane ? p.lane + " · " : "") + (p.known ? "already open when the page started" : "open for " + ago(p.since))));
+      row.appendChild(el("div", "psub muted", (p.lane ? p.lane + " · " : "") + (p.known ? "already open when the page started"
+        : p.early ? "already there when the watch started, " + ago(p.since) + " ago" : "open for " + ago(p.since))));
       if (p.link) row.appendChild(el("div", "psub linkline" + (p.link.strength === "maybe" ? " maybe" : ""), "← " + linkText(p.link)));
       var t = p.trace;
       if (t) {
@@ -2065,7 +2066,7 @@ JS = r'''"use strict";
     h.problems.slice(0, 6).forEach(function (p) {
       var item = el("div", "nitem");
       item.appendChild(el("span", "t1", p.text));
-      item.appendChild(el("span", "t2", (p.lane ? p.lane + " · " : "") + (p.known ? "open since before the page started" : "open for " + ago(p.since))));
+      item.appendChild(el("span", "t2", (p.lane ? p.lane + " · " : "") + (p.known ? "open since before the page started" : p.early ? "there when the watch started, " + ago(p.since) + " ago" : "open for " + ago(p.since))));
       var t = p.trace;
       if (t) item.appendChild(el("span", "t3", {
         waiting: "Auto-trace waiting for its turn…", running: "Tracing now…",

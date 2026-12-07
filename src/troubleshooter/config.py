@@ -18,6 +18,10 @@ class Settings:
     llm_url: str = ""
     llm_model: str = ""
     llm_api_key: str = field(default="", repr=False)
+    llm_token_url: str = ""       # a model server that wants a login first: where the access token is asked for
+    llm_token_scope: str = ""     # the scope that login asks for, if any
+    llm_client_id: str = field(default="", repr=False)
+    llm_client_secret: str = field(default="", repr=False)
     llm_verify_tls: bool = False
     llm_ca_file: str = ""
     llm_timeout: int = 300
@@ -73,6 +77,10 @@ def load():
         llm_url=os.environ.get("LLM_URL", "").rstrip("/"),
         llm_model=os.environ.get("LLM_MODEL", ""),
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
+        llm_token_url=os.environ.get("LLM_TOKEN_URL", "").strip(),
+        llm_token_scope=os.environ.get("LLM_TOKEN_SCOPE", "").strip(),
+        llm_client_id=os.environ.get("LLM_CLIENT_ID", "").strip(),
+        llm_client_secret=os.environ.get("LLM_CLIENT_SECRET", "").strip(),
         llm_verify_tls=_flag("LLM_VERIFY_TLS", "false"),
         llm_ca_file=os.environ.get("LLM_CA_FILE", ""),
         llm_timeout=int(os.environ.get("LLM_TIMEOUT_SECONDS", "300")),
@@ -128,12 +136,15 @@ def for_learning(s):
     """The settings ./ts learn talks to its model with: the chat's, unless a learn model is set.
 
     The chat's key is only sent to the chat's server: another server gets LEARN_LLM_API_KEY, or none.
+    The same goes for the chat's login (llm-token-url): its token never goes to another server.
     """
     if not (s.learn_llm_url or s.learn_llm_model):
         return s
     url = s.learn_llm_url or s.llm_url
-    key = s.learn_llm_api_key or (s.llm_api_key if url == s.llm_url else "")
-    return dataclasses.replace(s, llm_url=url, llm_model=s.learn_llm_model or s.llm_model, llm_api_key=key)
+    same = url == s.llm_url
+    key = s.learn_llm_api_key or (s.llm_api_key if same else "")
+    return dataclasses.replace(s, llm_url=url, llm_model=s.learn_llm_model or s.llm_model, llm_api_key=key,
+                               llm_token_url=s.llm_token_url if same else "")
 
 
 def short(host):

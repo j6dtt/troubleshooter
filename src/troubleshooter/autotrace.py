@@ -29,6 +29,8 @@ CAUSE = re.compile(r"^\s*[*_#\s]*(?:likely |root |probable )?cause[*_]*\s*:[*_]*
 TRACES_KEPT = 200
 TRACES_BYTES = 20 * 1024 * 1024
 SAVING = threading.Lock()
+GROUP_SHOWN = 15          # problems of one trace that are spelled out in its question; the rest are counted
+LINK_WAIT = 45            # seconds the search for a change before a new problem may take: traces don't wait longer
 REVIEW = 300              # seconds a fix stays open for its word once someone looks at it on the page
 WRONG = 3                 # wrong words before it must be looked at again, with a new word
 
@@ -265,6 +267,24 @@ class Health:
         # One file per host: hosts that stand alone share the log folder.
         self.path = os.path.join(settings.log_dir, f"watch-events-{self.box.here}.jsonl")
         self.events = self._load()
+        self.before = self._was_open()
+
+    def _was_open(self):
+        """What the record says was open when the watch last stopped: {key: its trace, or None when it had none
+        yet}. After a restart, one that was traced is shown with that trace and not traced again. Any other is
+        traced: it is new to Tracer, or its trace was cut off by the restart or kept back by the hourly limit."""
+        found = {}
+        for e in self.events:
+            k = e.get("key")
+            if not k:
+                continue   # a line from before problems carried a key: nothing can be told from it
+            if e.get("kind") == "new":
+                found[k] = None
+            elif e.get("kind") == "ok":
+                found.pop(k, None)
+            elif e.get("kind") == "traced" and k in found:
+                found[k] = {"state": "done", "id": e.get("id", ""), "cause": str(e.get("text", "")).partition(": likely ")[2]}
+        return found
 
     def _load(self):
         for path in (self.path, os.path.join(self.s.log_dir, "watch-events.jsonl")):  # the second: before 0.x
@@ -324,36 +344,85 @@ class Health:
             first = not self.checked
             for k, text in seen["problems"].items():
                 if k not in self.open:
-                    # A login added since the last round brings problems that were there already: shown, not traced.
-                    known = first or getattr(self.box, "first_seen", {}).get(where(k), 0) > self.checked
+                    # Shown, not traced: what was traced already before the watch last stopped (that trace still
+                    # opens), and what a login added since the last round brings with it.
+                    known = bool(first and self.before.get(k)) or getattr(self.box, "first_seen", {}).get(where(k), 0) > self.checked
                     self.open[k] = {"text": text, "since": now, "known": known, "lane": where(k)}
-                    if not known:
+                    if first and self.before.get(k):
+                        self.open[k]["trace"] = self.before[k]
+                    if first and not known:
+                        # There when the watch started: when it began is not known, so no change is tied to it. It is
+                        # news only if it is still there at the next look: what a start-up brings and takes away is not.
+                        self.open[k].update(early=True, unsure=True)
+                    elif not known:
                         added.append(k)
                         new.append({"time": now, "kind": "new", "text": text, "lane": where(k), "key": k})
                         self.log(f"The watch found a new problem: {text}")
                 else:
                     self.open[k]["text"] = text
+                    if self.open[k].pop("unsure", None):
+                        added.append(k)
+                        if k not in self.before:   # the record has it already when it was found before the restart
+                            new.append({"time": now, "kind": "new", "text": text, "lane": where(k), "key": k})
+                        self.log(f"When the watch started this was already wrong: {text}")
             for k in [k for k in self.open if k not in seen["problems"]]:
-                new.append({"time": now, "kind": "ok", "text": self.open.pop(k)["text"], "lane": where(k), "key": k})
+                gone = self.open.pop(k)
+                if not gone.get("unsure"):   # one that came and went with the start-up was never said
+                    new.append({"time": now, "kind": "ok", "text": gone["text"], "lane": where(k), "key": k})
             self.lines, self.hosts, self.checked, self.failed = seen["lines"], found, now, ""
             fresh = [(k, dict(self.open[k])) for k in added]
-        if fresh:
-            found_links = self._link(fresh, now)
-            with self.lock:
-                for k, link in found_links.items():
-                    if k in self.open:
-                        self.open[k]["link"] = link
-                for e in new:
-                    e["link"] = next((found_links[k] for k, p in fresh if p["text"] == e["text"] and k in found_links), None)
-                    if e["link"]:
-                        self.log(f"{e['text']} started {links.say(e['link'])}")
+        dated = [(k, p) for k, p in fresh if not p.get("early")]
+        found_links = self._link_soon(dated, now) if dated else {}
         with self.lock:
+            for k, link in found_links.items():
+                if k in self.open:
+                    self.open[k]["link"] = link
+            for e in new:
+                e["link"] = next((found_links[k] for k, p in fresh if p["text"] == e["text"] and k in found_links), None)
+                if e["link"]:
+                    self.log(f"{e['text']} started {links.say(e['link'])}")
             self.events += new
         if new:
             self._keep(new)
-        for k, p in fresh:
-            if self.auto and not k.endswith(" agent"):  # an agent that does not answer can't be traced through it
-                self.mark(k, self.auto.offer(k, {**p, "link": found_links.get(k)}))
+        self._offer()
+
+    def _offer(self):
+        """Ask for a trace of what is open and has none: one for all the problems of a host or cluster, since what
+        appears together there is one event with one cause to look for. Everything open is looked at, not only what
+        this round found, so a round that failed part-way leaves nothing untraced."""
+        if not self.auto:
+            return
+        lanes = {}
+        with self.lock:
+            for k, p in self.open.items():   # an agent that does not answer can't be traced through it
+                if not (p["known"] or p.get("unsure") or p.get("trace") or k.endswith(" agent")):
+                    lanes.setdefault(p["lane"], []).append((k, dict(p)))
+        for members in lanes.values():
+            link = next((p["link"] for _, p in members if p.get("link")), None)
+            shown = self.auto.offer([k for k, _ in members], {**members[0][1], "link": link, "texts": {k: p["text"] for k, p in members}})
+            for k, _ in members:
+                self.mark(k, shown)
+
+    def _link_soon(self, fresh, now):
+        """The change before each new problem, if it is found in time. A search that fails, or takes long because
+        a cluster answers slowly, must not hold up the record or the traces: they go on without it."""
+        if getattr(self, "linking", None) and self.linking.is_alive():
+            return {}   # the search for the round before is still going: one at a time
+        got = {}
+
+        def work():
+            try:
+                got["found"] = self._link(fresh, now)
+            except Exception as e:
+                got["why"] = str(e)
+        self.linking = threading.Thread(target=work, daemon=True)
+        self.linking.start()
+        self.linking.join(LINK_WAIT)
+        if self.linking.is_alive():
+            self.log(f"Looking for a change before {len(fresh)} new problem(s) took over {LINK_WAIT} s: they are traced without it")
+        elif "why" in got:
+            self.log(f"Could not look for a change before {len(fresh)} new problem(s): {got['why']}")
+        return got.get("found") or {}
 
     def _link(self, fresh, now):
         """A fresh snapshot of the lanes with new problems, then each problem's change, if any."""
@@ -407,7 +476,7 @@ class Health:
         with self.lock:
             return {"checked": self.checked, "every": self.s.watch_seconds, "failed": self.failed,
                     "problems": sorted(({"text": p["text"], "since": p["since"], "known": p["known"], "lane": p["lane"],
-                                         "link": p.get("link"), "trace": p.get("trace")}
+                                         "early": p.get("early", False), "link": p.get("link"), "trace": p.get("trace")}
                                         for p in self.open.values()), key=lambda p: -p["since"]),
                     "lines": self.lines, "hosts": self.hosts, "events": self.events[-60:][::-1],
                     "clusters": [{"name": c["where"], "kind": c["kind"], "line": c["line"], "problems": c["problems"],
@@ -428,41 +497,68 @@ def prepares(s):
 
 
 class AutoTrace:
-    """A new problem starts its own trace: one at a time, at most auto-trace-per-hour an hour. It looks only.
-    Where the page has approvers it may also prepare one fix: looked at and shown, never run by the trace."""
+    """New problems start a trace: one for all that appear together on a host or cluster, one trace at a time, at
+    most auto-trace-per-hour an hour. It looks only. Where the page has approvers it may also prepare one fix:
+    looked at and shown, never run by the trace."""
 
     def __init__(self, settings, log, health):
         self.s, self.log, self.health = settings, log, health
         self.prepare = prepares(settings)
         self.started, self.waiting = [], queue.Queue()
+        self.queued = {}  # host or cluster -> its trace that waits for its turn: problems that follow there join it
         self.chats = collections.OrderedDict()  # the newest, ready to be read and asked more
         self.lock = threading.Lock()
         threading.Thread(target=self._work, daemon=True).start()
 
-    def offer(self, k, problem):
-        """Called for each new problem. What to show for it now, or None when auto-trace is off."""
+    def offer(self, keys, problem):
+        """Called for the new problems of one host or cluster: one key, or several that appeared together; `problem`
+        is the first of them and problem["texts"] says all of them. What to show for them now, or None when
+        auto-trace is off."""
+        keys = [keys] if isinstance(keys, str) else list(keys)
+        problem = {**problem, "texts": dict(problem.get("texts") or {keys[0]: problem["text"]})}
         s = self.s
         if not s.auto_trace or s.auto_trace_per_hour <= 0 or not s.llm_url:
             return None
+        with self.lock:
+            job = self.queued.get(problem["lane"])
+            if job:   # the trace of that host or cluster has not started yet: these are part of the same event
+                job["keys"] += keys
+                job["problem"]["texts"].update(problem["texts"])
+                return {"state": "waiting"}
         now = time.time()
         self.started = [t for t in self.started if now - t < 3600]
         if len(self.started) >= s.auto_trace_per_hour:
-            self.log(f"Did not auto-trace {problem['text']}: {s.auto_trace_per_hour} were already started this hour")
+            self.log(f"Did not auto-trace {self.named(problem)}: {s.auto_trace_per_hour} were already started this hour")
             return {"state": "limit", "most": s.auto_trace_per_hour}
         self.started.append(now)
-        self.waiting.put((k, problem))
+        job = {"keys": keys, "problem": problem}
+        with self.lock:
+            self.queued[problem["lane"]] = job
+        self.waiting.put(job)
         return {"state": "waiting"}
+
+    @staticmethod
+    def named(problem):
+        """A trace's problem in one line: the first, and how many came with it."""
+        more = len(problem.get("texts") or {}) - 1
+        return problem["text"] + (f" (and {more} more at the same time)" if more > 0 else "")
 
     def _work(self):
         while True:
-            k, problem = self.waiting.get()
-            if not self.health.still_open(k):
-                continue  # it cleared before its turn
+            job = self.waiting.get()
+            problem = job["problem"]
+            with self.lock:
+                if self.queued.get(problem["lane"]) is job:
+                    del self.queued[problem["lane"]]   # from here on, what follows there is a trace of its own
+            keys = [k for k in job["keys"] if self.health.still_open(k)]
+            if not keys:
+                continue  # they cleared before their turn
             try:
-                self.run(k, problem)
+                self.run(keys, problem)
             except Exception as e:  # one failed trace must not stop the next
-                self.health.mark(k, {"state": "failed", "why": str(e)[:200]})
-                self.log(f"The auto-trace of {problem['text']} failed: {e}")
+                for k in keys:
+                    self.health.mark(k, {"state": "failed", "why": str(e)[:200]})
+                self.log(f"The auto-trace of {self.named(problem)} failed: {e}")
 
     def keep(self, chat):
         with self.lock:
@@ -486,8 +582,21 @@ class AutoTrace:
 
     def question(self, problem):
         link = problem.get("link")
-        text = [f"Auto-trace. The watch found a new problem at {time.strftime('%H:%M', time.localtime(problem['since']))} "
-                f"on {problem['lane']}: {problem['text']}"]
+        when = time.strftime('%H:%M', time.localtime(problem['since']))
+        texts = list((problem.get("texts") or {}).values()) or [problem["text"]]
+        text = [f"Auto-trace. The watch found a new problem at {when} on {problem['lane']}: {problem['text']}"]
+        if problem.get("early"):
+            text = [f"Auto-trace. When the watch started at {when}, this was already wrong on {problem['lane']}: {problem['text']}",
+                    "When it began is not known: find that out first, from the thing's own state and logs."]
+        if len(texts) > 1:   # what appears together is one event: its common cause is the thing to find
+            text = [(f"Auto-trace. When the watch started at {when}, {len(texts)} things were already wrong on {problem['lane']}:"
+                     if problem.get("early") else f"Auto-trace. The watch found {len(texts)} new problems at once at {when} on {problem['lane']}:"),
+                    *("- " + t for t in texts[:GROUP_SHOWN])]
+            if len(texts) > GROUP_SHOWN:
+                text.append(f"and {len(texts) - GROUP_SHOWN} more like them.")
+            text.append("They came together, so look first for what they have in common: the node, the cluster, the storage or "
+                        "the platform under them. Give one cause for all of them where the evidence shows one, and say which "
+                        "of them it does not explain." + (" When they began is not known: find that out first." if problem.get("early") else ""))
         if link and link["strength"] == "linked":
             text.append(f"It started {links.say(link)}. That change names the same thing: check it first.")
         elif link:
@@ -501,16 +610,21 @@ class AutoTrace:
                         "to approve. Nothing is run.")
         return "\n".join(text)
 
-    def run(self, k, problem):
+    def run(self, keys, problem):
+        """One trace, for one problem or for all that appeared together on a host or cluster."""
+        keys = [keys] if isinstance(keys, str) else list(keys)
+        texts = {**{keys[0]: problem["text"]}, **(problem.get("texts") or {})}
+        problem = {**problem, "texts": {k: texts.get(k, problem["text"]) for k in keys}}
         settings = fit(config.for_learning(self.s), self.prepare)  # the learn model when one is set, so people keep the chat model
         chat = Chat(secrets.token_urlsafe(12), AUTO, settings, self.log)
-        record = {"id": chat.id, "host": chat.session.box.here, "problem": problem["text"], "lane": problem["lane"],
+        record = {"id": chat.id, "host": chat.session.box.here, "problem": self.named(problem), "lane": problem["lane"],
                   "since": problem["since"], "link": problem.get("link"), "started": int(time.time()),
-                  "model": settings.llm_model, "state": "running"}
+                  "model": settings.llm_model, "state": "running", "count": len(keys)}
         chat.record = record
         chat.after = lambda: save(self.s, chat)
         self.keep(chat)
-        self.health.mark(k, {"state": "running", "id": chat.id})
+        for k in keys:
+            self.health.mark(k, {"state": "running", "id": chat.id})
         host = problem["lane"] if problem["lane"] in chat.session.box.agents else ""
         if problem["lane"] in chat.session.box.clusters:
             chat.session.use_context(problem["lane"])
@@ -524,12 +638,13 @@ class AutoTrace:
         prepared = next((e["title"] for e in chat.events if e["t"] == "fix"), "")
         record.update(state="done", cause=cause, fix=fix_in(said), prepared=prepared, finished=int(time.time()))
         save(self.s, chat)
-        self.health.mark(k, {"state": "done", "id": chat.id, "cause": cause, "prepared": prepared})
+        for k in keys:   # each of them is traced: the record says so for each, with the one trace they share
+            self.health.mark(k, {"state": "done", "id": chat.id, "cause": cause, "prepared": prepared})
+            self.health.note({"time": int(time.time()), "kind": "traced", "lane": problem["lane"], "id": chat.id, "key": k,
+                              "text": f"{problem['texts'][k]}: {('likely ' + cause) if cause else 'no cause found'}"})
         if prepared:
             self.log(f"The auto-trace prepared a fix for approval on the page, nothing run: {prepared}")
-        self.health.note({"time": int(time.time()), "kind": "traced", "lane": problem["lane"], "id": chat.id, "key": k,
-                          "text": f"{problem['text']}: {('likely ' + cause) if cause else 'no cause found'}"})
-        self.log(f"Auto-traced {problem['text']} on {problem['lane']}: "
+        self.log(f"Auto-traced {self.named(problem)} on {problem['lane']}: "
                  f"{('likely cause: ' + cause) if cause else 'no cause found'}")
 
 

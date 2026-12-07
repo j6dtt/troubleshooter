@@ -197,7 +197,17 @@ This host runs as: alone.
 ## Rules
 
 - One trace at a time, at most `auto-trace-per-hour`.
-- Problems already open when the container starts are not traced.
+- Problems that appear together on one host or cluster get one trace
+  between them, which looks for what they have in common. What follows
+  there while that trace waits joins it. The limit counts traces.
+- The search for a change before a problem never holds a trace up: if
+  it fails, or takes over 45 s, the trace starts without it.
+- After a restart, a problem that was traced already is shown with
+  that trace, and not traced again.
+- Any other problem open at a restart is traced once it is still
+  there at the second look: one new to Tracer, even if it began
+  before the restart, and one whose trace was cut off or kept back
+  by the hourly limit.
 - A problem that clears before its turn is skipped.
 - A restart, a state flip, or fewer ready is never a cause:
   that is what the problem looks like.

@@ -662,6 +662,14 @@ def check(settings):
         print("[skip] Runbooks: no ./runbooks folder mounted")
     print(f"[ok] Cases: {len(cases.all_cases(settings))} saved")
     check_hosts(settings, box, report)
+    if settings.llm_token_url:
+        try:
+            lasts = llm.login(settings)
+            report("Model login", True, settings.llm_token_url + (
+                f" (the token is good for {llm._lasts(lasts)})" if lasts else " (it does not say how long the token lasts)"))
+        except llm.LLMError as e:
+            report("Model login", False, str(e))
+            return 1
     try:
         ids = llm.models(settings)
         window = llm.context_tokens(settings)
@@ -712,6 +720,8 @@ def main():
     if command in ("--help", "-h", "help"):
         show_help()
         return 0
+    if command != "check":  # each login for the model is a line in the day's log; check says it on screen
+        llm.note = make_log(settings)
     if command == "check":
         return deep_check(settings) if "--deep" in sys.argv[2:] else check(settings)
     if command == "learn":
